@@ -81,6 +81,20 @@ int query_plan_build(const char *input, size_t input_len,
         bl += n; base[bl] = 0;
     }
 
+    /* Original (lowercased, whitespace-collapsed) text — used for the base
+       perspective so external providers get a natural query (stopwords kept). */
+    char orig[512]; size_t ol = 0; orig[0] = 0;
+    {
+        int sp = 0;
+        for (size_t i = 0; buf[i] && ol + 1 < sizeof orig; i++) {
+            char c = buf[i];
+            if (c==' '||c=='\t'||c=='\n'||c=='\r') { sp = 1; continue; }
+            if (sp && ol > 0) orig[ol++] = ' ';
+            sp = 0; orig[ol++] = c;
+        }
+        orig[ol] = 0;
+    }
+
     static const struct { const char *sfx; const char *name; } P[4] = {
         { "",               "base"           },
         { " definition",    "definition"     },
@@ -94,7 +108,8 @@ int query_plan_build(const char *input, size_t input_len,
     if (!out->items) { free(buf); return -1; }
     for (size_t i = 0; i < n; i++) {
         char q[600];
-        snprintf(q, sizeof q, "%s%s", base, P[i].sfx);
+        const char *stem = (i == 0 && orig[0]) ? orig : base;
+        snprintf(q, sizeof q, "%s%s", stem, P[i].sfx);
         out->items[i].text = strdup(q);
         out->items[i].perspective = strdup(P[i].name);
     }
