@@ -8,6 +8,19 @@ semantic versioning (pre-1.0: minor = feature, patch = fix).
 Initial public release of the msearch engine (Sandman Corporation).
 
 ### Added
+- **One-shot cross-platform bootstrapper**: `install.sh` (Linux/Termux/macOS) and
+  `install.ps1` (Windows) install deps, build, and print next steps — no manual setup.
+- Human UX: `msearch help`, `msearch version`, `msearch doctor`, friendly usage banner,
+  non-TTY no-args prints help instead of blocking. (Human-facing only; no AI tools.)
+- **Web-first, keyless default**: `web` provider (DuckDuckGo HTML → SearXNG fallback);
+  `ddg` provider. `msearch "query"` now searches the live web with zero config.
+- `msearch export <fmt> <file>` — export the corpus as `md` (human+AI report), `json`,
+  `csv`, `graph` (GraphML), `bib` (BibTeX); Parquet via DuckDB.
+- `msearch stats` (bar + sparkline overview), `msearch query` (FTS), `msearch graph`
+  (SimHash near-duplicate clusters), `msearch viz` (terminal charts).
+- **OpenAI-compatible AI adapter** (`MSEARCH_MODEL_URL`/`KEY`/`MODEL`) + opt-in AI query
+  expansion; OpenAI-compatible tool shim in the HTTP server for agent frameworks.
+- Docs: AI_INTEGRATION, DATA_SCIENCE, VISUALIZATION.
 - M0: NDJSON protocol, CLI shell, disposable session, schema bootstrap, stub provider.
 - M1: deterministic query planning + ranking; providers native/local/stub/brave/searxng;
   provenance and budgets.

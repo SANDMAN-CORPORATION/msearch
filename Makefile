@@ -2,13 +2,19 @@ CC      ?= cc
 CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE -Iinclude -Ithird_party/jsmn
 LDLIBS  ?= -lsqlite3 -lcurl -lm
 
+# Windows (MinGW/MSYS) needs Winsock; POSIX does not.
+ifeq ($(OS),Windows_NT)
+LDLIBS += -lws2_32
+endif
+
 SRC := src/main.c src/agent.c src/protocol.c src/query.c src/rank.c \
        src/db.c src/search.c src/search_brave.c src/search_searxng.c \
-       src/search_host.c src/search_native.c src/url.c src/cli.c \
+       src/search_host.c src/search_native.c src/search_ddg.c src/url.c src/cli.c \
        src/ms_log.c src/fetch/ssrf.c src/fetch/transport.c src/fetch/robots.c \
        src/extract/classify.c src/extract/extract.c src/extract/links.c \
        src/evidence/claims.c src/evidence/gate.c \
        src/relation/fingerprints.c src/model/provider.c src/server/http.c \
+       src/export/formats.c src/query/overview.c src/render/chart.c \
        third_party/jsmn/jsmn.c
 OBJ := $(SRC:.c=.o)
 
@@ -30,15 +36,19 @@ tests/test_agent:         tests/test_agent.c         $(TESTOBJ)
 tests/test_native_filter: tests/test_native_filter.c $(TESTOBJ)
 tests/test_extract:       tests/test_extract.c       $(TESTOBJ)
 tests/test_m34:           tests/test_m34.c           $(TESTOBJ)
+tests/test_chart:         tests/test_chart.c         src/render/chart.o
 
 tests/test_m0 tests/test_provider tests/test_url tests/test_db \
-      tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34:
+      tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
+      tests/test_chart:
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
-      tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34
+      tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
+      tests/test_chart
 	@for t in tests/test_m0 tests/test_provider tests/test_url tests/test_db \
-	          tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34; do \
+	          tests/test_agent tests/test_native_filter tests/test_extract \
+	          tests/test_m34 tests/test_chart; do \
 	  echo "== $$t"; ./$$t || exit 1; done
 
 test-live: msearch

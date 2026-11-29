@@ -12,14 +12,20 @@ required, no cloud required.
 ## Why msearch
 
 Most search tools hide the work behind a generated answer. msearch makes the research
-**inspectable**: the query perspectives it planned, the passages it retrieved, the source
-provenance, the ranking components, and whether the evidence is actually sufficient.
+**inspectable** and **works from the CLI as a first-class web crawler**: it plans multiple
+queries, searches the web (keyless by default), fetches the top results, extracts passages,
+and stores them in an offline, indexable corpus for research and data science.
 
-- **Local-first** — a persistent local corpus is the primary retrieval substrate.
+- **Web-first, keyless** — default provider searches DuckDuckGo (no key) with a SearXNG
+  fallback; no account required.
+- **Local-first** — every fetched page is stored in a persistent local corpus; later
+  queries run offline against the index.
 - **Deterministic** — identical corpus + query produce identical, explainable rankings.
-- **No AI required** — works fully offline with no model and no third-party search API.
+- **No AI required** — works fully offline with no model; optional AI query expansion is
+  subordinate (env-gated).
 - **Honest** — distinguishes relevance from evidence; never claims support the corpus lacks.
-- **Portable** — C11/POSIX; runs on Linux, Android Termux, and other POSIX systems.
+- **Portable** — C11; builds on Linux, Android Termux, and Windows (MinGW/MSYS with
+  Winsock). A `ms_compat.h` layer maps sockets/clock/mkdir per platform.
 
 ## Features
 
@@ -35,7 +41,23 @@ provenance, the ranking components, and whether the evidence is actually suffici
 
 ## Install
 
-Requirements: a C11 compiler (`cc`/`clang`/`gcc`), `sqlite3`, `libcurl`, and `make`.
+**One-shot bootstrapper (recommended)** — installs deps, builds, and prints next steps:
+
+```sh
+# Linux / Termux / macOS
+curl -fsSL https://raw.githubusercontent.com/Sandman-Corporation/msearch/main/install.sh | sh
+# or, from a clone:
+sh install.sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/Sandman-Corporation/msearch/main/install.ps1 | iex
+# or, from a clone:
+.\install.ps1
+```
+
+**Manual build** (requirements: C11 compiler, `sqlite3`, `libcurl`, `make`):
 
 ```sh
 git clone https://github.com/Sandman-Corporation/msearch.git
@@ -43,20 +65,20 @@ cd msearch
 make
 ```
 
-On Android Termux:
+On Android Termux: `pkg install clang sqlite libcurl make`.
+On Windows (MinGW/MSYS2): install `mingw-w64-x86_64-{gcc,sqlite3,curl}` + `make`.
 
-```sh
-pkg install clang sqlite libcurl make
-make
-```
+Then `./msearch` (or `msearch help`). The bootstrapper and installer are **human-facing**
+convenience only — no network calls beyond your OS package manager.
 
 ## Usage
 
 ```sh
 msearch                       # interactive session
-msearch "What is the WASI component model?"   # one-shot rank
+msearch "What is the WASI component model?"   # one-shot: web search + rank
 msearch add https://example.com/page          # acquire a page into the corpus
 msearch serve 8765            # local HTTP API on 127.0.0.1:8765
+msearch export corpus.json    # dump the corpus as JSON (data science)
 msearch promote https://example.com/page      # mark a source preferred
 msearch policy https://example.com/page 2.0   # set source weight
 msearch forget https://example.com/page       # remove a link
@@ -67,9 +89,9 @@ The corpus lives at `~/.msearch/memory.db` (override with `MSEARCH_MEMORY`).
 
 ## Providers
 
-`MSEARCH_PROVIDER` selects the search provider: `native` (default, FTS5 corpus),
-`local` (alias), `stub` (offline fixtures), `brave` (needs `MSEARCH_BRAVE_API_KEY`),
-`searxng`.
+`MSEARCH_PROVIDER` selects the provider: `web` (default — DuckDuckGo → SearXNG fallback,
+keyless), `ddg` (DuckDuckGo only), `native`/`local` (offline FTS5 corpus), `stub` (offline
+fixtures), `brave` (needs `MSEARCH_BRAVE_API_KEY`), `searxng` (needs `MSEARCH_SEARXNG_URL`).
 
 ## Modes
 
@@ -84,6 +106,32 @@ The corpus lives at `~/.msearch/memory.db` (override with `MSEARCH_MEMORY`).
 `GET http://127.0.0.1:8765/search?q=<query>&mode=rank` streams NDJSON events
 (`started`, `query_planned`, `result_ranked`, `page_fetched`, `claim_scored`, `completed`).
 See [docs/HTTP_API.md](docs/HTTP_API.md).
+
+## AI integration (optional)
+
+Point msearch at any OpenAI-compatible endpoint for AI-powered query expansion:
+```sh
+export MSEARCH_MODEL_URL="http://localhost:11434/v1/chat/completions"
+export MSEARCH_MODEL="llama3"
+msearch "what is the WASI component model?"
+```
+Or plug msearch into your agent framework via the OpenAI-compatible tool shim
+(`POST /v1/chat/completions`) / NDJSON HTTP / `agent_run` C API. See
+[docs/AI_INTEGRATION.md](docs/AI_INTEGRATION.md).
+
+## Data science & visualization
+
+```sh
+msearch stats                       # corpus overview (bar + sparkline)
+msearch query "wasi"                # deterministic FTS over passages
+msearch graph                       # near-duplicate clusters (SimHash)
+msearch export md report.md         # human + AI report
+msearch export csv corpus.csv       # pandas / spreadsheets
+msearch export graph corpus.graphml # Gephi / Observable
+msearch export bib refs.bib         # BibTeX
+```
+Parquet via DuckDB. See [docs/DATA_SCIENCE.md](docs/DATA_SCIENCE.md) and
+[docs/VISUALIZATION.md](docs/VISUALIZATION.md).
 
 ## Build & test
 
@@ -104,5 +152,15 @@ make g0       # M2 capability/performance gate (FTS5 tokenizer, 100k corpus)
 
 PolyForm Noncommercial License 1.0.0. Free for personal, educational, and noncommercial
 use. **Commercial use requires a separate paid license** — contact
-`licensing@sandmancorporation.dev`. See [LICENSE](LICENSE) and
+`zsarfreelance@gmail.com`. See [LICENSE](LICENSE) and
 [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
+
+## Support
+
+msearch is free for personal and noncommercial use. If it helps your research or
+workflow, you can support development:
+
+- **[Support via Razorpay](https://razorpay.me/@zsar)** — one-time contribution.
+- Commercial licensing: see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).
+
+Contributions are appreciated but never required. See [SUPPORT.md](SUPPORT.md).

@@ -5,6 +5,8 @@
 #include "evidence.h"
 #include "fetch.h"
 #include "extract.h"
+#include "model.h"
+#include "ms_compat.h"
 #include "ms_log.h"
 #include <stdlib.h>
 #include <string.h>
@@ -204,6 +206,26 @@ int agent_run(agent_t *a, const agent_request_t *req,
     planner_input = NULL;
 
     LOGI("query plan: %zu queries\n", plan.count);
+
+    /* --- Optional AI query expansion (subordinate; deterministic first) --- */
+    if (model_available() && model_task_policy(text) && plan.count < req->max_queries) {
+        char ai[8192];
+        if (model_complete(text, ai, sizeof ai) == 0 && ai[0]) {
+            char *save = NULL;
+            for (char *line = strtok_r(ai, "\n", &save); line && plan.count < req->max_queries; line = strtok_r(NULL, "\n", &save)) {
+                while (*line == ' ' || *line == '\t' || *line == '-') line++;
+                size_t len = strlen(line);
+                while (len && (line[len-1]=='\n'||line[len-1]=='\r'||line[len-1]==' ')) line[--len]=0;
+                if (len < 2) continue;
+                query_plan_item_t *ni = realloc(plan.items, (plan.count + 1) * sizeof *ni);
+                if (!ni) break;
+                plan.items = ni;
+                plan.items[plan.count].text = strdup(line);
+                plan.items[plan.count].perspective = strdup("ai");
+                plan.count++;
+            }
+        }
+    }
 
     /* --- Emit / persist queries --- */
     for (size_t i = 0; i < plan.count; i++) {

@@ -68,6 +68,8 @@ search_provider_t *search_provider_stub(void);
 search_provider_t *search_provider_brave(void);
 search_provider_t *search_provider_searxng(void);
 search_provider_t *search_provider_native(ms_db_t *db);
+search_provider_t *search_provider_ddg(void);
+search_provider_t *search_provider_web(void);
 
 /* name == NULL reads MSEARCH_PROVIDER; default "native".
    Recognized: "native", "local" (alias for native), "stub", "brave", "searxng".

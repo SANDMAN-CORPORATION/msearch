@@ -1,14 +1,11 @@
 #include "fetch.h"
 #include "url.h"
+#include "ms_compat.h"
 #include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#include <strings.h>
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <sys/socket.h>
 
 typedef struct { unsigned char *data; size_t len; size_t cap; size_t max; int overflow; } buf_t;
 

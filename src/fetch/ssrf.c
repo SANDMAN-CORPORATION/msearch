@@ -1,9 +1,7 @@
 #include "fetch.h"
+#include "ms_compat.h"
 #include <stdio.h>
 #include <string.h>
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <sys/socket.h>
 
 static int is_blocked_v4(unsigned int a) {
     unsigned int b1 = (a >> 24) & 0xff, b2 = (a >> 16) & 0xff;

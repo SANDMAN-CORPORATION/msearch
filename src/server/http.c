@@ -2,13 +2,11 @@
 #include "db.h"
 #include "search_provider.h"
 #include "agent.h"
+#include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
 #include <signal.h>
 
 static volatile sig_atomic_t g_stop = 0;
@@ -76,8 +74,13 @@ static void handle(int fd, ms_db_t *db, search_provider_t *provider) {
 
 int http_serve(const char *mem_path, int port, volatile int *cancel) {
     (void)cancel;
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { fprintf(stderr, "WSAStartup failed\n"); return 1; }
+#else
     signal(SIGINT, on_int);
     signal(SIGPIPE, SIG_IGN);
+#endif
     db_memory_init(mem_path);
     ms_db_t *db = NULL; int mem_ok = 0;
     if (db_session_open(&db, mem_path, &mem_ok) != 0) { fprintf(stderr, "db failed\n"); return 1; }

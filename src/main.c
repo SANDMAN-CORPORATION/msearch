@@ -3,9 +3,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <signal.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <sys/types.h>
+#include "ms_compat.h"
 #include <curl/curl.h>
 #include <sqlite3.h>
 #include "ms_log.h"
@@ -15,6 +13,8 @@
 #include "fetch.h"
 #include "extract.h"
 #include "server.h"
+#include "export.h"
+#include "query.h"
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
@@ -132,10 +132,82 @@ static int run_admin(const char *mem_path, const char *cmd, const char *url, con
     return rc;
 }
 
+/* Export the corpus (links + pages + passages) as JSON for data science. */
+static void json_str(FILE *f, const char *s) {
+    fputc('"', f);
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        if (*p == '"' || *p == '\\') { fputc('\\', f); fputc(*p, f); }
+        else if (*p == '\n') fputs("\\n", f);
+        else if (*p == '\r') fputs("\\r", f);
+        else if (*p == '\t') fputs("\\t", f);
+        else if (*p < 0x20) fprintf(f, "\\u%04x", *p);
+        else fputc(*p, f);
+    }
+    fputc('"', f);
+}
+
+static int run_export(const char *mem_path, const char *file) {
+    ms_db_t *db = NULL;
+    if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); return 1; }
+    sqlite3 *h = db_handle(db);
+    FILE *f = fopen(file, "w");
+    if (!f) { fprintf(stderr, "cannot write %s\n", file); db_close(db); return 1; }
+    fputs("[\n", f);
+    sqlite3_stmt *st = NULL;
+    int first = 1;
+    if (sqlite3_prepare_v2(h,
+        "SELECT l.canonical_url, pg.title, pg.content_type, pg.bytes, p.ordinal, p.text "
+        "FROM link l JOIN page pg ON pg.link_id=l.id JOIN passage p ON p.page_id=pg.id "
+        "ORDER BY l.id, p.ordinal", -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *url = (const char *)sqlite3_column_text(st, 0);
+            const char *title = (const char *)sqlite3_column_text(st, 1);
+            const char *ct = (const char *)sqlite3_column_text(st, 2);
+            int ord = sqlite3_column_int(st, 4);
+            const char *text = (const char *)sqlite3_column_text(st, 5);
+            if (!first) fputs(",\n", f);
+            first = 0;
+            fputs("{\"url\":", f); json_str(f, url);
+            fputs(",\"title\":", f); json_str(f, title);
+            fputs(",\"content_type\":", f); json_str(f, ct);
+            fprintf(f, ",\"ordinal\":%d,\"text\":", ord); json_str(f, text);
+            fputc('}', f);
+        }
+        sqlite3_finalize(st);
+    }
+    fputs("\n]\n", f);
+    fclose(f);
+    db_close(db);
+    printf("exported corpus to %s\n", file);
+    return 0;
+}
+
+static void usage(void) {
+    printf(
+"msearch — local-first web research (Sandman Corporation)\n\n"
+"USAGE\n"
+"  msearch                       interactive session\n"
+"  msearch \"question\"            one-shot: web search + rank\n"
+"  msearch add <url>             fetch a page into the corpus\n"
+"  msearch serve [port]          local HTTP API (default 8765)\n"
+"  msearch stats                 corpus overview (charts)\n"
+"  msearch query \"<terms>\"        deterministic full-text search\n"
+"  msearch graph                 near-duplicate clusters\n"
+"  msearch export <fmt> <file>   export: md|json|csv|graph|bib\n"
+"  msearch promote|policy|forget|recrawl <url> [arg]\n"
+"  msearch doctor                environment check\n"
+"  msearch help | version\n\n"
+"Providers: MSEARCH_PROVIDER=web|ddg|native|stub|brave|searxng (default: web)\n"
+"Corpus:    ~/.msearch/memory.db (override: MSEARCH_MEMORY)\n"
+"Docs:      docs/USER_GUIDE.md\n");
+}
+
 int main(int argc, char **argv) {
     ms_log_init();
     signal(SIGINT, on_sigint);
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) {
         fprintf(stderr, "msearch: fatal: curl_global_init failed\n");
@@ -161,6 +233,39 @@ int main(int argc, char **argv) {
     if (db_memory_init(mem_path) != 0)
         LOGI("warning: memory init failed at %s\n", mem_path);
 
+    /* Human-friendly: help / version / doctor. */
+    if (argc >= 2 && (strcmp(argv[1],"help")==0 || strcmp(argv[1],"--help")==0 || strcmp(argv[1],"-h")==0)) {
+        usage();
+        curl_global_cleanup();
+        return 0;
+    }
+    if (argc >= 2 && (strcmp(argv[1],"version")==0 || strcmp(argv[1],"--version")==0 || strcmp(argv[1],"-V")==0)) {
+        printf("msearch 0.1.0 (Sandman Corporation)\n");
+        curl_global_cleanup();
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1],"doctor")==0) {
+        printf("msearch doctor\n");
+        printf("  version:   0.1.0\n");
+        printf("  platform:  %s\n",
+#ifdef _WIN32
+            "windows");
+#else
+            "posix");
+#endif
+        printf("  corpus:    %s\n", mem_path);
+        printf("  provider:  %s\n", getenv("MSEARCH_PROVIDER") ? getenv("MSEARCH_PROVIDER") : "web (default)");
+        printf("  model:     %s\n", getenv("MSEARCH_MODEL_URL") ? "configured" : "disabled (deterministic)");
+        curl_global_cleanup();
+        return 0;
+    }
+    /* No args + non-TTY: show usage instead of blocking on stdin. */
+    if (argc < 2 && !isatty(0)) {
+        usage();
+        curl_global_cleanup();
+        return 0;
+    }
+
     /* msearch add URL — acquisition path (corpus RW), before session setup. */
     if (argc >= 2 && strcmp(argv[1], "add") == 0) {
         if (argc < 3) { fprintf(stderr, "usage: msearch add URL\n"); curl_global_cleanup(); return 1; }
@@ -184,6 +289,41 @@ int main(int argc, char **argv) {
         return http_serve(mem_path, port, (volatile int *)&g_cancel);
     }
 
+    /* Export the corpus (data science + AI + human). msearch export <fmt> <file>. */
+    if (argc >= 2 && strcmp(argv[1], "export") == 0) {
+        if (argc < 4) { fprintf(stderr, "usage: msearch export <json|csv|md|graph|bib> <file>\n"); curl_global_cleanup(); return 1; }
+        const char *fmt = argv[2];
+        const char *file = argv[3];
+    /* Local deterministic queries + viz. msearch stats|query|graph. */
+    if (argc >= 2 && (strcmp(argv[1],"stats")==0 || strcmp(argv[1],"query")==0 || strcmp(argv[1],"graph")==0)) {
+        ms_db_t *db = NULL;
+        if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
+        sqlite3 *h = db_handle(db);
+        int rc;
+        if (strcmp(argv[1],"stats")==0) rc = cmd_stats(h);
+        else if (strcmp(argv[1],"graph")==0) rc = cmd_graph(h);
+        else rc = cmd_query(h, argc >= 3 ? argv[2] : "");
+        db_close(db);
+        curl_global_cleanup();
+        return rc;
+    }
+
+    ms_db_t *db = NULL;
+        if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
+        sqlite3 *h = db_handle(db);
+        int rc;
+        if (strcmp(fmt, "json") == 0) rc = run_export(mem_path, file);
+        else if (strcmp(fmt, "csv") == 0) rc = export_csv(h, file);
+        else if (strcmp(fmt, "md") == 0) rc = export_md(h, file);
+        else if (strcmp(fmt, "graph") == 0) rc = export_graph(h, file);
+        else if (strcmp(fmt, "bib") == 0) rc = export_bib(h, file);
+        else { fprintf(stderr, "unknown format: %s\n", fmt); rc = 1; }
+        db_close(db);
+        curl_global_cleanup();
+        if (rc == 0) printf("exported %s to %s\n", fmt, file);
+        return rc;
+    }
+
     ms_db_t *db = NULL;
     int mem_ok = 0;
     if (db_session_open(&db, mem_path, &mem_ok) != 0) {
@@ -198,7 +338,7 @@ int main(int argc, char **argv) {
     search_provider_t *provider = search_provider_create(NULL, db);
     if (!provider) {
         fprintf(stderr, "msearch: fatal: unknown provider "
-                        "(MSEARCH_PROVIDER must be native, local, stub, brave, or searxng)\n");
+                        "(MSEARCH_PROVIDER must be web, ddg, native, local, stub, brave, or searxng)\n");
         db_close(db);
         curl_global_cleanup();
         return 1;

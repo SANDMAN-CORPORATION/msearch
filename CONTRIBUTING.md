@@ -39,5 +39,5 @@ Requirements: C11 compiler, sqlite3, libcurl, make.
 
 ## Reporting security issues
 
-Email `security@sandmancorporation.dev` privately; do not open public issues for
+Email `zsarfreelance@gmail.com` privately; do not open public issues for
 vulnerabilities.
