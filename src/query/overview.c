@@ -14,11 +14,11 @@ static long long count(sqlite3 *h, const char *sql) {
     return n;
 }
 
-int cmd_stats(sqlite3 *h) {
+int cmd_stats(sqlite3 *h, FILE *out) {
     long long links = count(h, "SELECT COUNT(*) FROM link");
     long long pages = count(h, "SELECT COUNT(*) FROM page");
     long long passages = count(h, "SELECT COUNT(*) FROM passage");
-    printf("Corpus: %lld links · %lld pages · %lld passages\n", links, pages, passages);
+    fprintf(out, "Corpus: %lld links · %lld pages · %lld passages\n", links, pages, passages);
 
     /* Top hosts bar chart */
     sqlite3_stmt *st = NULL;
@@ -36,9 +36,9 @@ int cmd_stats(sqlite3 *h) {
         sqlite3_finalize(st);
     }
     if (n > 0) {
-        printf("\nTop hosts:\n");
+        fprintf(out, "\nTop hosts:\n");
         char bar[256];
-        for (int i = 0; i < n; i++) { bar_chart(hosts[i], vals[i], mx, 20, bar, sizeof bar); printf("  %s\n", bar); }
+        for (int i = 0; i < n; i++) { bar_chart(hosts[i], vals[i], mx, 20, bar, sizeof bar); fprintf(out, "  %s\n", bar); }
     }
 
     /* Timeline sparkline: passages per page */
@@ -48,11 +48,11 @@ int cmd_stats(sqlite3 *h) {
         while (sqlite3_step(st) == SQLITE_ROW && np < 64) pv[np++] = sqlite3_column_double(st, 0);
         sqlite3_finalize(st);
     }
-    if (np > 0) { char sp[256]; sparkline(pv, np, sp, sizeof sp); printf("\nPassages/page: %s\n", sp); }
+    if (np > 0) { char sp[256]; sparkline(pv, np, sp, sizeof sp); fprintf(out, "\nPassages/page: %s\n", sp); }
     return 0;
 }
 
-int cmd_query(sqlite3 *h, const char *q) {
+int cmd_query(sqlite3 *h, const char *q, FILE *out) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h,
         "SELECT p.text, l.canonical_url FROM passage_fts f "
@@ -60,7 +60,7 @@ int cmd_query(sqlite3 *h, const char *q) {
         "JOIN link l ON l.id=pg.link_id WHERE passage_fts MATCH ? "
         "ORDER BY bm25(passage_fts) ASC, f.rowid ASC LIMIT 20",
         -1, &st, NULL) != SQLITE_OK) {
-        printf("query failed (empty MATCH or no FTS)\n");
+        fprintf(out, "query failed (empty MATCH or no FTS)\n");
         return 1;
     }
     sqlite3_bind_text(st, 1, q, -1, SQLITE_STATIC);
@@ -68,14 +68,14 @@ int cmd_query(sqlite3 *h, const char *q) {
     while (sqlite3_step(st) == SQLITE_ROW) {
         const char *text = (const char *)sqlite3_column_text(st, 0);
         const char *url = (const char *)sqlite3_column_text(st, 1);
-        printf("%d. %s\n   %s\n", ++n, text ? text : "", url ? url : "");
+        fprintf(out, "%d. %s\n   %s\n", ++n, text ? text : "", url ? url : "");
     }
     sqlite3_finalize(st);
-    if (n == 0) printf("No matches.\n");
+    if (n == 0) fprintf(out, "No matches.\n");
     return 0;
 }
 
-int cmd_graph(sqlite3 *h) {
+int cmd_graph(sqlite3 *h, FILE *out) {
     /* SimHash near-duplicate clusters over passages. */
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h, "SELECT text FROM passage ORDER BY id", -1, &st, NULL) != SQLITE_OK) return 1;
@@ -91,6 +91,6 @@ int cmd_graph(sqlite3 *h) {
         for (int j = 0; j < i; j++) if (is_near_duplicate(hashes[i], hashes[j], 3)) { in_cluster = 1; break; }
         if (!in_cluster) clusters++;
     }
-    printf("Passages: %d · near-duplicate clusters (hamming<=3): %d\n", nh, clusters);
+    fprintf(out, "Passages: %d · near-duplicate clusters (hamming<=3): %d\n", nh, clusters);
     return 0;
 }

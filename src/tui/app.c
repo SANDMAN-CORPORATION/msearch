@@ -2,10 +2,14 @@
 #include "tui.h"
 #include "agent.h"
 #include "protocol.h"
+#include "query.h"
+#include "export.h"
+#include "update.h"
 #include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <signal.h>
 
@@ -17,125 +21,149 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
 #else
 #include <termios.h>
 
-static const char *pc_line(const char *a, const char *b, const char *c);
-
 static struct termios g_saved;
 static int g_raw = 0;
-
 static void restore(void) {
     if (g_raw) { tcsetattr(0, TCSAFLUSH, &g_saved); g_raw = 0; }
-    fputs("\033[?25h\033[?1049l", stdout);
-    fflush(stdout);
+    fputs("\033[?25h\033[?1049l", stdout); fflush(stdout);
 }
-
 static void on_sig(int s) { (void)s; restore(); exit(0); }
 
-/* tiny JSON string/num extractors (flat object) */
+static const char *pc_c(void){ return "\033[36m"; }
+static const char *pc_b(const char *s){ static char t[64]; snprintf(t,sizeof t,"\033[1m%s\033[0m",s); return t; }
+
 static void jstr(const char *js, const char *k, char *o, size_t osz) {
-    o[0] = 0; char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", k);
-    const char *p = strstr(js, pat); if (!p) return;
-    p = strchr(p + strlen(pat), ':'); if (!p) return; p++;
-    while (*p==' '||*p==':') p++; if (*p!='"') return; p++;
-    size_t j=0; for (; *p && j+1<osz; p++){ if(*p=='\\'&&p[1]){p++;o[j++]=*p;continue;} if(*p=='"')break; o[j++]=*p; } o[j]=0;
+    o[0]=0; char pat[64]; snprintf(pat,sizeof pat,"\"%s\"",k);
+    const char *p=strstr(js,pat); if(!p)return; p=strchr(p+strlen(pat),':'); if(!p)return; p++;
+    while(*p==' '||*p==':')p++; if(*p!='"')return; p++;
+    size_t j=0; for(;*p&&j+1<osz;p++){ if(*p=='\\'&&p[1]){p++;o[j++]=*p;continue;} if(*p=='"')break; o[j++]=*p; } o[j]=0;
 }
 static long jnum(const char *js, const char *k) {
-    char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", k);
-    const char *p = strstr(js, pat); if (!p) return 0;
-    p = strchr(p + strlen(pat), ':'); if (!p) return 0; p++;
-    while (*p==' '||*p==':') p++; return strtol(p, NULL, 10);
+    char pat[64]; snprintf(pat,sizeof pat,"\"%s\"",k);
+    const char *p=strstr(js,pat); if(!p)return 0; p=strchr(p+strlen(pat),':'); if(!p)return 0; p++;
+    while(*p==' '||*p==':')p++; return strtol(p,NULL,10);
 }
 
 typedef struct { char *buf; size_t len, cap; } sbuf_t;
 static void sb_add(sbuf_t *s, const char *line) {
-    if (s->len + strlen(line) + 2 > s->cap) {
-        size_t nc = s->cap ? s->cap * 2 : 4096;
-        char *p = realloc(s->buf, nc); if (!p) return; s->buf = p; s->cap = nc;
+    if (s->len + strlen(line) + 2 > s->cap) { size_t nc=s->cap?s->cap*2:4096; char *p=realloc(s->buf,nc); if(!p)return; s->buf=p; s->cap=nc; }
+    s->len += (size_t)snprintf(s->buf+s->len, s->cap-s->len, "%s\n", line);
+}
+static void sb_addf(sbuf_t *s, const char *fmt, ...) {
+    char l[1200]; va_list ap; va_start(ap,fmt); vsnprintf(l,sizeof l,fmt,ap); va_end(ap); sb_add(s,l);
+}
+
+static const char *MENU[] = {"Search","Add URL","Stats","Graph","Export","Update","Quit"};
+#define NMENU (int)(sizeof MENU/sizeof MENU[0])
+
+static void draw(sbuf_t *s, int sel, int input_mode, const char *input) {
+    fputs("\033[H\033[2J", stdout);
+    printf("  \033[1;36m msearch \033[0m · local-first web research · ↑/↓ select · Enter run · q quit\n");
+    printf("  ─────────────────────────────────────────────\n");
+    if (input_mode) printf("  %s> %s\033[0m\n", pc_c(), input);
+    else for (int i = 0; i < NMENU; i++)
+        printf("  %s %s\n", i==sel ? "\033[1;36m❯\033[0m" : " ", i==sel ? pc_b(MENU[i]) : MENU[i]);
+    printf("  ─────────────────────────────────────────────\n");
+    char *copy = strdup(s->buf ? s->buf : "");
+    if (copy) {
+        char *save=NULL; char *lines[64]; int n=0;
+        for (char *ln=strtok_r(copy,"\n",&save); ln&&n<64; ln=strtok_r(NULL,"\n",&save)) lines[n++]=ln;
+        int start = n>16?n-16:0;
+        for (int i=start;i<n;i++) printf("%s\n", lines[i]);
+        free(copy);
     }
-    s->len += (size_t)snprintf(s->buf + s->len, s->cap - s->len, "%s\n", line);
+    fflush(stdout);
 }
 
 static int tui_emit(void *ctx, const agent_event_t *ev) {
-    sbuf_t *s = ctx;
-    const char *t = ev->type, *pl = ev->payload_json;
+    sbuf_t *s = ctx; const char *t=ev->type, *pl=ev->payload_json;
     char v[512], u[1024], st[64];
-    if (!strcmp(t, "query_planned")) { jstr(pl,"perspective",v,sizeof v); jstr(pl,"query",st,sizeof st); sb_add(s, pc_line("🔍 ", v, st)); }
-    else if (!strcmp(t, "result_ranked")) { jstr(pl,"title",v,sizeof v); jstr(pl,"url",u,sizeof u); long sc=jnum(pl,"rank_score"); char l[1200]; snprintf(l,sizeof l,"  %s  (score %ld)", v[0]?v:u, sc); sb_add(s,l); char l2[1100]; snprintf(l2,sizeof l2,"     %s",u); sb_add(s,l2); }
-    else if (!strcmp(t, "completed")) { long n=jnum(pl,"results"),sr=jnum(pl,"sources"); jstr(pl,"status",st,sizeof st); char l[256]; snprintf(l,sizeof l,"Done: %ld results from %ld sources (%s)",n,sr,st); sb_add(s,l); }
-    else if (!strcmp(t, "error")) { jstr(pl,"message",v,sizeof v); char l[600]; snprintf(l,sizeof l,"Error: %s",v[0]?v:"search failed"); sb_add(s,l); }
+    if (!strcmp(t,"query_planned")) { jstr(pl,"perspective",v,sizeof v); jstr(pl,"query",st,sizeof st); sb_addf(s,"🔍 %s: %s", v, st); }
+    else if (!strcmp(t,"result_ranked")) { jstr(pl,"title",v,sizeof v); jstr(pl,"url",u,sizeof u); long sc=jnum(pl,"rank_score"); sb_addf(s,"  %s  (score %ld)", v[0]?v:u, sc); sb_addf(s,"     %s", u); }
+    else if (!strcmp(t,"completed")) { long n=jnum(pl,"results"),sr=jnum(pl,"sources"); jstr(pl,"status",st,sizeof st); sb_addf(s,"Done: %ld results from %ld sources (%s)", n, sr, st); }
+    else if (!strcmp(t,"error")) { jstr(pl,"message",v,sizeof v); sb_addf(s,"Error: %s", v[0]?v:"search failed"); }
     return 0;
 }
 
-/* helper to build "prefix + title + suffix" */
-static const char *pc_line(const char *a, const char *b, const char *c) {
-    static char tmp[1200]; snprintf(tmp, sizeof tmp, "%s%s: %s", a, b, c); return tmp;
+static void run_query(agent_t *a, const char *text, sbuf_t *s) {
+    char esc[4096]; size_t j=0;
+    for (const char *p=text; *p && j+6<sizeof esc; p++){ if(*p=='"'||*p=='\\')esc[j++]='\\'; esc[j++]=*p; } esc[j]=0;
+    char req[6144]; snprintf(req,sizeof req,"{\"protocol\":\"msearch/0.1\",\"type\":\"request\",\"request_id\":\"t1\",\"mode\":\"rank\",\"input\":{\"text\":\"%s\"},\"search\":{\"use_memory\":true},\"budget\":{\"queries\":4,\"results_per_query\":10,\"seconds\":30,\"bytes\":4000000},\"model\":{\"enabled\":false}}",esc);
+    protocol_request_t pr; memset(&pr,0,sizeof pr);
+    if (protocol_decode_request(req,strlen(req),&pr)!=0) return;
+    int m=protocol_mode_from_str(pr.mode);
+    agent_request_t ar; memset(&ar,0,sizeof ar);
+    ar.request_id=pr.request_id; ar.mode=(m<0)?MS_MODE_RANK:(ms_mode_t)m;
+    ar.input_text.ptr=pr.text; ar.input_text.len=strlen(pr.text);
+    ar.max_queries=pr.max_queries; ar.max_results_per_query=pr.max_results_per_query;
+    ar.max_seconds=pr.max_seconds; ar.max_bytes=pr.max_bytes; ar.use_memory=pr.use_memory;
+    ar.model_enabled=pr.model_enabled;
+    agent_run(a,&ar,tui_emit,s);
+    protocol_free_request(&pr);
 }
 
-static void draw(sbuf_t *s, const char *input) {
-    fputs("\033[H\033[2J", stdout);
-    printf("  msearch  ·  local-first web research  ·  (q to quit)\n");
-    printf("  ─────────────────────────────────────────────\n");
-    /* show last ~20 result lines */
-    char *copy = strdup(s->buf ? s->buf : "");
-    if (copy) {
-        char *save = NULL;
-        char *lines[64]; int n = 0;
-        for (char *ln = strtok_r(copy, "\n", &save); ln && n < 64; ln = strtok_r(NULL, "\n", &save)) lines[n++] = ln;
-        int start = n > 18 ? n - 18 : 0;
-        for (int i = start; i < n; i++) printf("%s\n", lines[i]);
-        free(copy);
-    }
-    printf("  ─────────────────────────────────────────────\n> %s", input);
-    fflush(stdout);
+static void run_capture(int which, sqlite3 *h, sbuf_t *s) {
+    char *buf=NULL; size_t sz=0;
+    FILE *ms = open_memstream(&buf,&sz);
+    if (!ms) return;
+    if (which==0) cmd_stats(h,ms); else cmd_graph(h,ms);
+    fclose(ms);
+    sb_add(s, buf ? buf : "");
+    free(buf);
 }
 
 int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
     if (!isatty(0) || !isatty(1)) return -1;
-    if (tcgetattr(0, &g_saved) != 0) return -1;
-    struct termios raw = g_saved;
-    raw.c_lflag &= ~(ICANON | ECHO);
-    raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
-    tcsetattr(0, TCSAFLUSH, &raw); g_raw = 1;
-    signal(SIGINT, on_sig);
+    if (tcgetattr(0,&g_saved)!=0) return -1;
+    struct termios raw=g_saved; raw.c_lflag&=~(ICANON|ECHO); raw.c_cc[VMIN]=1; raw.c_cc[VTIME]=0;
+    tcsetattr(0,TCSAFLUSH,&raw); g_raw=1; signal(SIGINT,on_sig);
     fputs("\033[?1049h\033[?25l", stdout);
 
     agent_t *a = agent_create(db, provider);
     if (!a) { restore(); return -1; }
     agent_set_cancel_flag(a, cancel);
+    sqlite3 *h = db_handle(db);
 
     sbuf_t results = {0};
+    int sel = 0, input_mode = 0;
     char input[4096]; size_t ilen = 0;
-    draw(&results, input);
+    draw(&results, sel, 0, input);
+
     for (;;) {
         char ch;
-        if (read(0, &ch, 1) <= 0) break;
-        if (ch == 3) break;                 /* Ctrl-C */
-        if (ch == 4 && ilen == 0) break;    /* Ctrl-D */
-        if (ch == '\n' || ch == '\r') {
-            input[ilen] = 0;
-            if (ilen > 0) {
-                char rid[16]; snprintf(rid, sizeof rid, "t%lu", (unsigned long)results.len);
-                char esc[4096]; /* minimal escape */
-                size_t j=0; for (const char *p=input; *p && j+6<sizeof esc; p++){ if(*p=='"'||*p=='\\')esc[j++]='\\'; esc[j++]=*p; } esc[j]=0;
-                char req[6144]; snprintf(req,sizeof req,"{\"protocol\":\"msearch/0.1\",\"type\":\"request\",\"request_id\":\"%s\",\"mode\":\"rank\",\"input\":{\"text\":\"%s\"},\"search\":{\"use_memory\":true},\"budget\":{\"queries\":4,\"results_per_query\":10,\"seconds\":30,\"bytes\":4000000},\"model\":{\"enabled\":false}}",rid,esc);
-                protocol_request_t pr; memset(&pr,0,sizeof pr);
-                if (protocol_decode_request(req,strlen(req),&pr)==0) {
-                    int m=protocol_mode_from_str(pr.mode);
-                    agent_request_t ar; memset(&ar,0,sizeof ar);
-                    ar.request_id=pr.request_id; ar.mode=(m<0)?MS_MODE_RANK:(ms_mode_t)m;
-                    ar.input_text.ptr=pr.text; ar.input_text.len=strlen(pr.text);
-                    ar.max_queries=pr.max_queries; ar.max_results_per_query=pr.max_results_per_query;
-                    ar.max_seconds=pr.max_seconds; ar.max_bytes=pr.max_bytes; ar.use_memory=pr.use_memory;
-                    ar.model_enabled=pr.model_enabled;
-                    agent_run(a,&ar,tui_emit,&results);
-                    protocol_free_request(&pr);
+        if (read(0,&ch,1) <= 0) break;
+        if (ch == 3) break;
+        if (ch == 4 && ilen == 0 && !input_mode) break;
+        if (input_mode) {
+            if (ch == 27) { input_mode=0; ilen=0; input[0]=0; draw(&results,sel,0,input); continue; }
+            if (ch=='\n'||ch=='\r') {
+                input[ilen]=0;
+                if (ilen>0) {
+                    if (sel==0) run_query(a,input,&results);
+                    else if (sel==1) { char msg[1200]; char *av[]={"msearch","add",input,NULL}; msearch_run(av,msg,sizeof msg); sb_add(&results,msg); }
                 }
-                ilen = 0; input[0] = 0;
+                ilen=0; input[0]=0; input_mode=0; draw(&results,sel,0,input); continue;
             }
-            draw(&results, input);
+            if (ch==127||ch==8) { if(ilen>0)input[--ilen]=0; draw(&results,sel,1,input); continue; }
+            if (ch>=32 && ilen+1<sizeof input){ input[ilen++]=ch; input[ilen]=0; draw(&results,sel,1,input); }
             continue;
         }
-        if (ch == 127 || ch == 8) { if (ilen > 0) input[--ilen] = 0; draw(&results, input); continue; }
-        if (ch >= 32 && ilen + 1 < sizeof input) { input[ilen++] = ch; input[ilen] = 0; draw(&results, input); }
+        if (ch=='q') break;
+        if (ch==27) {
+            char b1,b2; if (read(0,&b1,1)<=0) break; if (read(0,&b2,1)<=0) break;
+            if (b1=='['&&b2=='A'){ sel=(sel+NMENU-1)%NMENU; draw(&results,sel,0,input); }
+            else if (b1=='['&&b2=='B'){ sel=(sel+1)%NMENU; draw(&results,sel,0,input); }
+            continue;
+        }
+        if (ch=='\n'||ch=='\r') {
+            if (sel==0||sel==1) { input_mode=1; ilen=0; input[0]=0; draw(&results,sel,1,input); }
+            else if (sel==2) { run_capture(0,h,&results); draw(&results,sel,0,input); }
+            else if (sel==3) { run_capture(1,h,&results); draw(&results,sel,0,input); }
+            else if (sel==4) { int rc=export_md(h,"report.md"); sb_addf(&results, rc==0?"exported report.md":"export failed"); draw(&results,sel,0,input); }
+            else if (sel==5) { char out[1024]; const char *src=getenv("MSEARCH_SRC"); msearch_update(src&&src[0]?src:"~/msearch",out,sizeof out); sb_add(&results,out); draw(&results,sel,0,input); }
+            else break;
+            continue;
+        }
     }
     agent_destroy(a);
     free(results.buf);

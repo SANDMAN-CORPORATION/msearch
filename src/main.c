@@ -17,6 +17,7 @@
 #include "query.h"
 #include "url.h"
 #include "tui.h"
+#include "update.h"
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
@@ -208,9 +209,12 @@ static void usage(void) {
     printf(
 "msearch — local-first web research (Sandman Corporation)\n\n"
 "USAGE\n"
-"  msearch                       interactive session\n"
+"  msearch                       full-screen app (menu, charts)\n"
+"  msearch --cli                 classic developer CLI\n"
 "  msearch \"question\"            one-shot: web search + rank\n"
+"  msearch --json \"question\"     one-shot NDJSON (scripts)\n"
 "  msearch add <url>             fetch a page into the corpus\n"
+"  msearch update                pull latest + rebuild\n"
 "  msearch serve [port]          local HTTP API (default 8765)\n"
 "  msearch stats                 corpus overview (charts)\n"
 "  msearch query \"<terms>\"        deterministic full-text search\n"
@@ -322,9 +326,9 @@ int main(int argc, char **argv) {
         if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
         sqlite3 *h = db_handle(db);
         int rc;
-        if (strcmp(argv[1],"stats")==0) rc = cmd_stats(h);
-        else if (strcmp(argv[1],"graph")==0) rc = cmd_graph(h);
-        else rc = cmd_query(h, argc >= 3 ? argv[2] : "");
+        if (strcmp(argv[1],"stats")==0) rc = cmd_stats(h, stdout);
+        else if (strcmp(argv[1],"graph")==0) rc = cmd_graph(h, stdout);
+        else rc = cmd_query(h, argc >= 3 ? argv[2] : "", stdout);
         db_close(db);
         curl_global_cleanup();
         return rc;
@@ -376,6 +380,17 @@ int main(int argc, char **argv) {
                 "Set MSEARCH_PROVIDER=stub for offline mode.\n");
     }
 
+    /* msearch update — pull + rebuild. */
+    if (argc >= 2 && strcmp(argv[1], "update") == 0) {
+        const char *src = getenv("MSEARCH_SRC");
+        if (!src || !src[0]) src = "~/msearch";
+        char out[1024];
+        int rc = msearch_update(src, out, sizeof out);
+        printf("%s\n", out);
+        provider->close(provider); db_close(db); curl_global_cleanup();
+        return rc;
+    }
+
     /* Full-screen TUI: msearch app | --tui */
     if (argc >= 2 && (strcmp(argv[1], "app") == 0 || strcmp(argv[1], "--tui") == 0)) {
         int rc = tui_run(db, provider, (volatile int *)&g_cancel);
@@ -386,24 +401,32 @@ int main(int argc, char **argv) {
         /* fall through to classic on unsupported terminal */
     }
 
-    /* --json anywhere → NDJSON; default human. */
-    int json = 0;
-    for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--json") == 0) json = 1;
+    /* --cli → classic loop; --json → NDJSON; default human. */
+    int json = 0, cli = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) json = 1;
+        if (strcmp(argv[i], "--cli") == 0) cli = 1;
+    }
 
     int rc;
-    if (argc > 1) {
+    if (argc > 1 && !cli) {
         char buf[4096]; buf[0] = 0;
         int first = 1;
         for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "--json") == 0) continue;
+            if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--cli") == 0) continue;
             if (!first) strncat(buf, " ", sizeof buf - strlen(buf) - 1);
             strncat(buf, argv[i], sizeof buf - strlen(buf) - 1);
             first = 0;
         }
-        rc = cli_run_one_ex(db, provider, buf, (volatile int *)&g_cancel, json);
-    } else {
+        if (buf[0]) { rc = cli_run_one_ex(db, provider, buf, (volatile int *)&g_cancel, json); }
+        else { if (isatty(0)) welcome(); rc = cli_run_loop_ex(db, provider, (volatile int *)&g_cancel, json); }
+    } else if (cli) {
         if (isatty(0)) welcome();
         rc = cli_run_loop_ex(db, provider, (volatile int *)&g_cancel, json);
+    } else {
+        /* no args + TTY → full-screen TUI app */
+        rc = tui_run(db, provider, (volatile int *)&g_cancel);
+        if (rc != 0) { if (isatty(0)) welcome(); rc = cli_run_loop_ex(db, provider, (volatile int *)&g_cancel, json); }
     }
 
     provider->close(provider);

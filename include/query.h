@@ -1,6 +1,7 @@
 #ifndef MSEARCH_QUERY_H
 #define MSEARCH_QUERY_H
 #include <stddef.h>
+#include <stdio.h>
 #include <sqlite3.h>
 
 typedef struct {
@@ -17,9 +18,9 @@ int query_plan_build(const char *input, size_t input_len,
                      size_t max_queries, query_plan_t *out);
 void query_plan_free(query_plan_t *plan);
 
-/* Local deterministic queries + overview (data science). */
-int cmd_stats(sqlite3 *h);
-int cmd_query(sqlite3 *h, const char *q);
-int cmd_graph(sqlite3 *h);
+/* Local deterministic queries + overview (data science). out defaults to stdout. */
+int cmd_stats(sqlite3 *h, FILE *out);
+int cmd_query(sqlite3 *h, const char *q, FILE *out);
+int cmd_graph(sqlite3 *h, FILE *out);
 
 #endif

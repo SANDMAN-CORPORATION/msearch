@@ -163,11 +163,6 @@ int cli_run_one_ex(ms_db_t *db, search_provider_t *provider, const char *text,
     return rc;
 }
 
-int cli_run_one(ms_db_t *db, search_provider_t *provider, const char *text,
-                volatile int *cancel) {
-    return cli_run_one_ex(db, provider, text, cancel, 0);
-}
-
 int cli_run_loop_ex(ms_db_t *db, search_provider_t *provider, volatile int *cancel, int json) {
     agent_t *a = agent_create(db, provider);
     if (!a) return -1;
@@ -189,8 +184,4 @@ int cli_run_loop_ex(ms_db_t *db, search_provider_t *provider, volatile int *canc
     }
     agent_destroy(a);
     return 0;
-}
-
-int cli_run_loop(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
-    return cli_run_loop_ex(db, provider, cancel, 0);
 }
