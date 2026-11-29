@@ -1,48 +1,76 @@
 #!/bin/sh
 # msearch one-shot bootstrapper (POSIX: Linux, Android/Termux, macOS)
-# Installs build deps, builds msearch, and prints next steps.
+# Works whether run inside a clone OR piped via curl (fetches source first).
 set -e
 
-echo "== msearch bootstrapper =="
+REPO_URL="https://github.com/Sandman-Corporation/msearch.git"
+DEFAULT_DEST="${MSEARCH_SRC:-$HOME/msearch}"
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+die() { echo "error: $*" >&2; exit 1; }
+
 install_deps() {
   if have pkg; then
-    echo "Detected Termux (pkg)."
+    echo "Detected Termux (pkg). Installing deps..."
     pkg update -y
     pkg install -y clang sqlite libcurl make git
   elif have apt-get; then
-    echo "Detected Debian/Ubuntu (apt)."
+    echo "Detected Debian/Ubuntu (apt). Installing deps..."
     sudo apt-get update -y
     sudo apt-get install -y build-essential libsqlite3-dev libcurl4-openssl-dev make git
   elif have dnf; then
-    echo "Detected Fedora (dnf)."
+    echo "Detected Fedora (dnf). Installing deps..."
     sudo dnf install -y gcc make sqlite-devel libcurl-devel git
   elif have pacman; then
-    echo "Detected Arch (pacman)."
+    echo "Detected Arch (pacman). Installing deps..."
     sudo pacman -S --noconfirm base-devel sqlite curl make git
   elif have brew; then
-    echo "Detected macOS (brew)."
+    echo "Detected macOS (brew). Installing deps..."
     brew install sqlite curl make
   else
-    echo "No supported package manager found."
-    echo "Install manually: a C11 compiler, sqlite3, libcurl, make."
-    exit 1
+    die "no supported package manager (pkg/apt/dnf/pacman/brew). Install a C11 compiler, sqlite3, libcurl, make, git manually."
   fi
 }
 
-# Install deps only if a build tool is missing.
+echo "== msearch bootstrapper =="
+
+# 1. Locate or fetch the source.
+if [ -f Makefile ] && [ -d src ]; then
+  SRC="$(pwd)"
+  echo "Using source in: $SRC"
+else
+  have git || die "git is required to fetch msearch (not inside a clone). Install git, or clone manually: git clone $REPO_URL"
+  if [ ! -d "$DEFAULT_DEST/.git" ]; then
+    echo "Fetching msearch into: $DEFAULT_DEST"
+    git clone --depth 1 "$REPO_URL" "$DEFAULT_DEST"
+  else
+    echo "Using existing clone: $DEFAULT_DEST"
+  fi
+  SRC="$DEFAULT_DEST"
+fi
+
+cd "$SRC"
+
+# 2. Ensure build tools.
 if ! have make || ! have cc; then
   install_deps
 fi
+have make || die "make still missing after dependency install."
+have cc   || die "C compiler (cc) still missing after dependency install."
 
+# 3. Build.
 echo "Building msearch..."
-make
+make || die "build failed. See errors above."
+
+[ -x "$SRC/msearch" ] || die "build did not produce $SRC/msearch"
 
 echo ""
 echo "== msearch ready =="
-echo "Run:   ./msearch"
-echo "Try:   ./msearch \"what is the WASI component model?\""
-echo "Docs:  docs/USER_GUIDE.md"
-echo "Install globally (optional): make install PREFIX=/usr/local"
+echo "Binary: $SRC/msearch"
+echo "Run:    \"$SRC/msearch\""
+echo "Try:    \"$SRC/msearch\" \"what is the WASI component model?\""
+echo "Docs:   $SRC/docs/USER_GUIDE.md"
+echo ""
+echo "Optional: add to PATH (create ~/bin symlink):"
+echo "  mkdir -p ~/bin && ln -sf \"$SRC/msearch\" ~/bin/msearch"
