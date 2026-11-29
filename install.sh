@@ -66,27 +66,43 @@ make || die "build failed. See errors above."
 
 [ -x "$SRC/msearch" ] || die "build did not produce $SRC/msearch"
 
+# 4. Install onto PATH so users just type `msearch`.
+BIN_DIR=""
+if [ -n "$PREFIX" ] && [ -d "$PREFIX/bin" ] && [ -w "$PREFIX/bin" ]; then
+  BIN_DIR="$PREFIX/bin"                       # Termux
+elif [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+  BIN_DIR="/usr/local/bin"
+else
+  BIN_DIR="$HOME/.bin"
+  mkdir -p "$BIN_DIR"
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) echo "export PATH=\"$BIN_DIR:\$PATH\"" >> "$HOME/.bashrc" 2>/dev/null || true ;;
+  esac
+fi
+ln -sf "$SRC/msearch" "$BIN_DIR/msearch" 2>/dev/null || true
+
+# 5. Colors (only when stdout is a real terminal).
+if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+  G=$'\033[32m'; C=$'\033[36m'; B=$'\033[1m'; Y=$'\033[33m'; R=$'\033[0m'
+else
+  G=""; C=""; B=""; Y=""; R=""
+fi
+
 echo ""
-echo "============================================================"
-echo " msearch is installed and ready."
-echo "============================================================"
+echo "${G}${B}  msearch installed${R}"
 echo ""
-echo "What it is: a local-first web research tool. Ask a question;"
-echo "it searches the web, fetches pages, and builds an offline index."
+echo "  ${B}What it is:${R} a local-first web research tool. Ask a question;"
+echo "  it searches the web, fetches pages, and builds an offline index."
 echo ""
-echo "Binary: $SRC/msearch"
+if command -v msearch >/dev/null 2>&1 || [ -x "$BIN_DIR/msearch" ]; then
+  echo "  ${G}Get started:${R}  ${C}msearch${R}"
+  echo "  ${G}Try:${R}          ${C}msearch \"what is the WASI component model?\"${R}"
+  echo "  ${G}Help:${R}         ${C}msearch help${R}"
+else
+  echo "  ${Y}Add to PATH:${R}  ${C}export PATH=\"$BIN_DIR:\$PATH\"${R}"
+  echo "  ${G}Then run:${R}     ${C}msearch${R}"
+fi
 echo ""
-echo "Try it now:"
-echo "  \"$SRC/msearch\""
-echo "  (then type a question, e.g.: what is the WASI component model?)"
+echo "  ${C}Docs:${R} $SRC/docs/USER_GUIDE.md"
 echo ""
-echo "One-shot:"
-echo "  \"$SRC/msearch\" \"what is the WASI component model?\""
-echo ""
-echo "Add to PATH (so you can just type 'msearch'):"
-echo "  mkdir -p ~/bin && ln -sf \"$SRC/msearch\" ~/bin/msearch"
-echo "  (then restart the shell or: export PATH=~/bin:\$PATH)"
-echo ""
-echo "New here? Run:  \"$SRC/msearch\" help"
-echo "Docs:          $SRC/docs/USER_GUIDE.md"
-echo "============================================================"

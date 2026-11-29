@@ -185,18 +185,26 @@ static int run_export(const char *mem_path, const char *file) {
     return 0;
 }
 
+static int use_color(void) {
+    const char *t = getenv("TERM");
+    return isatty(1) && t && strcmp(t, "dumb") != 0;
+}
+
 static void welcome(void) {
-    printf(
-"\n"
-"  msearch — local-first web research\n"
-"  Ask a question; it searches the web and builds an offline index.\n"
-"\n"
-"  Type a question and press Enter. Blank line or Ctrl-D exits.\n"
-"  Commands: /help  /stats  /add <url>  /export  /quit\n"
-"\n");
+    int c = use_color();
+    const char *G = c ? "\033[32m" : "", *C = c ? "\033[36m" : "",
+               *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
+    printf("\n");
+    printf("  %s%s  msearch — local-first web research%s\n", B, C, R);
+    printf("  Ask a question; it searches the web and builds an offline index.\n\n");
+    printf("  Type a question and press Enter. Blank line or Ctrl-D exits.\n");
+    printf("  %sCommands:%s /help  /stats  /add <url>  /export  /quit\n\n", B, R);
 }
 
 static void usage(void) {
+    int c = use_color();
+    const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
+    printf("%s%sUSAGE%s\n", B, C, R);
     printf(
 "msearch — local-first web research (Sandman Corporation)\n\n"
 "USAGE\n"
