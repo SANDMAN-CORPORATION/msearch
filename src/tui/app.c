@@ -29,7 +29,7 @@ static void restore(void) {
 }
 static void on_sig(int s) { (void)s; restore(); exit(0); }
 
-static const char *pc_c(void){ return "\033[36m"; }
+static const char *pc_c(void){ const char *t=getenv("MSEARCH_THEME"); if(t&&strcmp(t,"colorblind")==0) return "\033[34m"; if(t&&strcmp(t,"contrast")==0) return "\033[1;34m"; return "\033[36m"; }
 static const char *pc_b(const char *s){ static char t[64]; snprintf(t,sizeof t,"\033[1m%s\033[0m",s); return t; }
 
 static void jstr(const char *js, const char *k, char *o, size_t osz) {
@@ -160,7 +160,7 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
             else if (sel==2) { run_capture(0,h,&results); draw(&results,sel,0,input); }
             else if (sel==3) { run_capture(1,h,&results); draw(&results,sel,0,input); }
             else if (sel==4) { int rc=export_md(h,"report.md"); sb_addf(&results, rc==0?"exported report.md":"export failed"); draw(&results,sel,0,input); }
-            else if (sel==5) { char out[1024]; const char *src=getenv("MSEARCH_SRC"); msearch_update(src&&src[0]?src:"~/msearch",out,sizeof out); sb_add(&results,out); draw(&results,sel,0,input); }
+            else if (sel==5) { char out[1024]; const char *src=getenv("MSEARCH_SRC"); char home[1024]; if(!src||!src[0]){ const char *h=getenv("HOME"); snprintf(home,sizeof home,"%s/msearch",h?h:"."); src=home; } msearch_update(src,out,sizeof out); sb_add(&results,out); draw(&results,sel,0,input); }
             else break;
             continue;
         }

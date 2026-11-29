@@ -383,7 +383,12 @@ int main(int argc, char **argv) {
     /* msearch update — pull + rebuild. */
     if (argc >= 2 && strcmp(argv[1], "update") == 0) {
         const char *src = getenv("MSEARCH_SRC");
-        if (!src || !src[0]) src = "~/msearch";
+        char homedir[1024];
+        if (!src || !src[0]) {
+            const char *home = getenv("HOME");
+            snprintf(homedir, sizeof homedir, "%s/msearch", home ? home : ".");
+            src = homedir;
+        }
         char out[1024];
         int rc = msearch_update(src, out, sizeof out);
         printf("%s\n", out);

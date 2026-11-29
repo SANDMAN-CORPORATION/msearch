@@ -15,8 +15,15 @@ make
 
 ## First query
 
+**App mode (recommended):** just run `msearch` — a full-screen menu app with buttons
+(Search, Add URL, Stats, Graph, Export, Update, Quit). Use ↑/↓ + Enter, `q` to quit.
+
+**Classic CLI (developers):**
 ```sh
-msearch "What is the WASI component model?"
+msearch --cli                 # classic prompt
+msearch "who runs sandman corporation?"   # one-shot (formatted)
+msearch --json "..."          # NDJSON for scripts
+msearch update                # pull latest + rebuild
 ```
 
 You will see the planned queries, the ranked sources with score breakdowns, and a
