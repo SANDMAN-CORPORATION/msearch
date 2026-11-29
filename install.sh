@@ -45,7 +45,8 @@ else
     echo "Fetching msearch into: $DEFAULT_DEST"
     git clone --depth 1 "$REPO_URL" "$DEFAULT_DEST"
   else
-    echo "Using existing clone: $DEFAULT_DEST"
+    echo "Using existing clone: $DEFAULT_DEST (pulling latest)"
+    git -C "$DEFAULT_DEST" pull --ff-only origin main 2>/dev/null || true
   fi
   SRC="$DEFAULT_DEST"
 fi

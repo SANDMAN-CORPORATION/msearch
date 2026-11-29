@@ -57,8 +57,9 @@ int fetch_url(const char *url, fetch_result_t *out,
         curl_url_cleanup(u); snprintf(err, errsz, "malformed url"); return -1;
     }
     char scheme[16] = {0}, host[256] = {0};
-    curl_url_get(u, CURLUPART_SCHEME, scheme, sizeof scheme, 0);
-    curl_url_get(u, CURLUPART_HOST, host, sizeof host, 0);
+    char *hs = NULL, *hh = NULL;
+    if (curl_url_get(u, CURLUPART_SCHEME, &hs, 0) == CURLUE_OK && hs) { snprintf(scheme, sizeof scheme, "%s", hs); curl_free(hs); }
+    if (curl_url_get(u, CURLUPART_HOST, &hh, 0) == CURLUE_OK && hh) { snprintf(host, sizeof host, "%s", hh); curl_free(hh); }
     curl_url_cleanup(u);
     if (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) {
         snprintf(err, errsz, "unsupported scheme"); return -1;
@@ -135,7 +136,8 @@ int fetch_url(const char *url, fetch_result_t *out,
         CURLU *u2 = curl_url();
         if (u2 && curl_url_set(u2, CURLUPART_URL, eff, 0) == CURLUE_OK) {
             char h2[256] = {0};
-            curl_url_get(u2, CURLUPART_HOST, h2, sizeof h2, 0);
+            char *hh2 = NULL;
+            if (curl_url_get(u2, CURLUPART_HOST, &hh2, 0) == CURLUE_OK && hh2) { snprintf(h2, sizeof h2, "%s", hh2); curl_free(hh2); }
             if (h2[0] && strcasecmp(h2, host) != 0) {
                 curl_url_cleanup(u2); free(b.data);
                 snprintf(err, errsz, "cross-host redirect rejected");

@@ -20,7 +20,8 @@ if ((Test-Path Makefile) -and (Test-Path src)) {
     Write-Host "Fetching msearch into: $DefaultDest"
     git clone --depth 1 $RepoUrl $DefaultDest
   } else {
-    Write-Host "Using existing clone: $DefaultDest"
+    Write-Host "Using existing clone: $DefaultDest (pulling latest)"
+    git -C $DefaultDest pull --ff-only origin main 2>$null
   }
   $Src = $DefaultDest
 }

@@ -15,6 +15,7 @@
 #include "server.h"
 #include "export.h"
 #include "query.h"
+#include "url.h"
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
@@ -57,18 +58,20 @@ static int run_add(const char *mem_path, const char *url) {
     char host[256] = {0}, path_key[8] = "/";
     CURLU *u = curl_url();
     if (u && curl_url_set(u, CURLUPART_URL, fr.final_url, 0) == CURLUE_OK) {
-        char h[256] = {0}, pth[1024] = {0};
-        if (curl_url_get(u, CURLUPART_HOST, h, sizeof h, 0) == CURLUE_OK) {
+        char *h = NULL, *pth = NULL;
+        if (curl_url_get(u, CURLUPART_HOST, &h, 0) == CURLUE_OK && h) {
             snprintf(host, sizeof host, "%s", h);
             for (char *x = host; *x; x++) *x = (char)tolower((unsigned char)*x);
+            curl_free(h);
         }
-        if (curl_url_get(u, CURLUPART_PATH, pth, sizeof pth, 0) == CURLUE_OK) {
+        if (curl_url_get(u, CURLUPART_PATH, &pth, 0) == CURLUE_OK && pth) {
             if (pth[0] == '/' && pth[1]) {
                 const char *seg = pth + 1;
                 const char *slash = strchr(seg, '/');
                 size_t sl = slash ? (size_t)(slash - seg) : strlen(seg);
                 if (sl > 0 && sl < sizeof path_key) { memcpy(path_key, seg, sl); path_key[sl] = 0; }
             }
+            curl_free(pth);
         }
         curl_url_cleanup(u);
     }

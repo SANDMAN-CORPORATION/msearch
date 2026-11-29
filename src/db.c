@@ -107,9 +107,6 @@ static const char *MEMORY_SCHEMA =
 " UNIQUE(page_id, ordinal),"
 " UNIQUE(page_id, text_hash),"
 " FOREIGN KEY (page_id) REFERENCES page(id) ON DELETE CASCADE);"
-"CREATE VIRTUAL TABLE passage_fts USING fts5("
-" text, content='', contentless_delete=1,"
-" tokenize = 'unicode61 tokenchars ''_-.''');"
 "CREATE TABLE scenario ("
 " id INTEGER PRIMARY KEY,"
 " name TEXT NOT NULL UNIQUE,"
@@ -142,6 +139,11 @@ int db_memory_init(const char *path) {
             sqlite3_close(h);
             return -1;
         }
+        /* FTS5 contentless_delete needs SQLite 3.43+; fall back on older builds. */
+        const char *fts = sqlite3_libversion_number() >= 3043000
+            ? "CREATE VIRTUAL TABLE passage_fts USING fts5(text, content='', contentless_delete=1, tokenize='unicode61 tokenchars ''_-.''');"
+            : "CREATE VIRTUAL TABLE passage_fts USING fts5(text, content='', tokenize='unicode61 tokenchars ''_-.''');";
+        exec(h, fts);
     }
     sqlite3_close(h);
     return 0;
