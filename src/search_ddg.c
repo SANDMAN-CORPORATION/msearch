@@ -77,10 +77,10 @@ static int ddg_execute(search_provider_t *p, const search_request_t *req, search
     /* Parse result__a anchors + result__snippet. */
     char *html = b.data ? b.data : strdup("");
     int rank = 0;
-    char *p = html;
-    while ((p = strstr(p, "result__a")) != NULL && rank < (int)req->max_results) {
-        char *href = strstr(p, "href=\"");
-        if (!href) { p += 10; continue; }
+    char *ptr = html;
+    while ((ptr = strstr(ptr, "result__a")) != NULL && rank < (int)req->max_results) {
+        char *href = strstr(ptr, "href=\"");
+        if (!href) { ptr += 10; continue; }
         href += 6;
         char *endq = strchr(href, '"');
         if (!endq) break;
@@ -98,7 +98,7 @@ static int ddg_execute(search_provider_t *p, const search_request_t *req, search
         search_result_t r = { u, title, snippet, ++rank, 0 };
         if (sink(ctx, &r) != 0) { free(u); free(title); free(snippet); free(html); return -1; }
         free(u); free(title); free(snippet);
-        p = endq;
+        ptr = endq;
     }
     free(html);
     return 0;
