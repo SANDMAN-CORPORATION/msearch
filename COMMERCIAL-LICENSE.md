@@ -20,7 +20,7 @@ Any use that is not a permitted noncommercial purpose, including but not limited
 
 Contact Sandman Corporation:
 
-- Email: `licensing@sandmancorporation.dev`
+- Email: `zsarfreelance@gmail.com`
 - GitHub: <https://github.com/Sandman-Corporation>
 
 A commercial license grants the right to use, modify, and distribute msearch for
