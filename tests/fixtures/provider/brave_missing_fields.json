@@ -1,0 +1,1 @@
+{"web":{"results":[{"title":"No URL","description":"x"},{"url":"https://example.com/no-title","description":"y"},{"title":"Good","url":"https://example.com/good","description":"z"},{"title":"No desc","url":"https://example.com/nodesc"},{"url":"https://example.com/no-title-2"},{"title":123,"url":"https://example.com/bad-title-type"}]}}

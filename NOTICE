@@ -1,0 +1,25 @@
+msearch
+=======
+
+msearch is a local-first, deterministic web-research engine.
+
+Product of Sandman Corporation.
+https://github.com/Sandman-Corporation
+
+Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
+Free for personal, educational, and noncommercial use.
+Commercial use requires a separate paid license (see COMMERCIAL-LICENSE.md).
+
+Required Notice: Copyright Sandman Corporation (https://github.com/Sandman-Corporation)
+
+Trademarks
+----------
+"msearch" and "Sandman Corporation" are trademarks of Sandman Corporation.
+This notice does not grant trademark rights.
+
+Third-party components
+----------------------
+- jsmn (MIT) — vendored JSON parser in third_party/jsmn.
+- libcurl (curl license) — linked, not vendored.
+- SQLite (public domain) — linked, not vendored.
+See THIRD_PARTY_NOTICES.md for details.

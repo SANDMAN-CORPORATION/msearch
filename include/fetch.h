@@ -1,0 +1,29 @@
+#ifndef MSEARCH_FETCH_H
+#define MSEARCH_FETCH_H
+#include <stddef.h>
+
+typedef struct {
+    char *final_url;      /* canonicalized final URL after redirects */
+    char *title;          /* first <title>, or NULL */
+    long  status_code;
+    char *content_type;   /* normalized media type, or NULL */
+    unsigned char *body;  /* decompressed body bytes */
+    size_t body_len;
+    char *content_hash;   /* FNV-1a hex of raw body */
+} fetch_result_t;
+
+/* Fetch one http(s) URL under SSRF + size + time policy.
+   Returns 0 on success, -1 on rejection/failure (message in err). */
+int fetch_url(const char *url, fetch_result_t *out,
+              long timeout_ms, size_t max_bytes,
+              volatile int *cancel, char *err, size_t errsz);
+
+void fetch_result_free(fetch_result_t *r);
+
+/* SSRF: returns 0 if host resolves only to public addresses, -1 otherwise. */
+int ssrf_host_allowed(const char *host, char *err, size_t errsz);
+
+/* robots.txt: 1 if path allowed for UA, 0 if disallowed. */
+int robots_allowed(const char *robots, const char *path, const char *ua);
+
+#endif

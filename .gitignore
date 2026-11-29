@@ -1,0 +1,31 @@
+# Build artifacts
+*.o
+*.exe
+msearch
+tests/test_m0
+tests/test_provider
+tests/test_url
+tests/test_db
+tests/test_agent
+tests/test_native_filter
+tests/test_extract
+tests/test_m34
+tests/g0_capability
+tests/g0_scale
+
+# Databases / corpora
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+g0_capability.db
+g0_scale_*.db
+
+# Build dir
+build/
+
+# Editor / OS
+.DS_Store
+*.swp
+.vscode/
+.idea/

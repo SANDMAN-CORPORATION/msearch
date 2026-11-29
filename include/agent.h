@@ -1,0 +1,42 @@
+#ifndef MSEARCH_AGENT_H
+#define MSEARCH_AGENT_H
+#include <stddef.h>
+#include "db.h"
+#include "search_provider.h"
+
+typedef struct agent agent_t;
+
+typedef struct { const char *ptr; size_t len; } ms_slice_t;
+
+typedef enum { MS_MODE_RANK, MS_MODE_INVESTIGATE, MS_MODE_RESEARCH } ms_mode_t;
+
+typedef struct {
+    const char *request_id;
+    ms_mode_t mode;
+    ms_slice_t input_text;
+    size_t max_queries;
+    size_t max_results_per_query;
+    size_t max_seconds;
+    size_t max_bytes;
+    int use_memory;
+    int recrawl_memory;
+    int model_enabled;
+
+    const char * const *include_hosts;
+    size_t include_hosts_count;
+    const char * const *exclude_hosts;
+    size_t exclude_hosts_count;
+} agent_request_t;
+
+typedef struct { const char *type; const char *payload_json; } agent_event_t;
+typedef int (*agent_event_fn)(void *ctx, const agent_event_t *event);
+
+/* Provider is borrowed: the caller owns its lifetime. */
+agent_t *agent_create(ms_db_t *db, search_provider_t *provider);
+void     agent_destroy(agent_t *agent);
+void     agent_set_cancel_flag(agent_t *agent, volatile int *flag);
+void     agent_cancel(agent_t *agent);
+int      agent_run(agent_t *a, const agent_request_t *req,
+                   agent_event_fn emit, void *emit_ctx);
+
+#endif

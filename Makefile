@@ -1,0 +1,70 @@
+CC      ?= cc
+CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE -Iinclude -Ithird_party/jsmn
+LDLIBS  ?= -lsqlite3 -lcurl -lm
+
+SRC := src/main.c src/agent.c src/protocol.c src/query.c src/rank.c \
+       src/db.c src/search.c src/search_brave.c src/search_searxng.c \
+       src/search_host.c src/search_native.c src/url.c src/cli.c \
+       src/ms_log.c src/fetch/ssrf.c src/fetch/transport.c src/fetch/robots.c \
+       src/extract/classify.c src/extract/extract.c src/extract/links.c \
+       src/evidence/claims.c src/evidence/gate.c \
+       src/relation/fingerprints.c src/model/provider.c src/server/http.c \
+       third_party/jsmn/jsmn.c
+OBJ := $(SRC:.c=.o)
+
+all: msearch
+
+msearch: $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+TESTOBJ := $(filter-out src/main.o,$(OBJ))
+
+tests/test_m0:            tests/test_m0.c            $(TESTOBJ)
+tests/test_provider:      tests/test_provider.c      $(TESTOBJ)
+tests/test_url:           tests/test_url.c           $(TESTOBJ)
+tests/test_db:            tests/test_db.c            $(TESTOBJ)
+tests/test_agent:         tests/test_agent.c         $(TESTOBJ)
+tests/test_native_filter: tests/test_native_filter.c $(TESTOBJ)
+tests/test_extract:       tests/test_extract.c       $(TESTOBJ)
+tests/test_m34:           tests/test_m34.c           $(TESTOBJ)
+
+tests/test_m0 tests/test_provider tests/test_url tests/test_db \
+      tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34:
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
+      tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34
+	@for t in tests/test_m0 tests/test_provider tests/test_url tests/test_db \
+	          tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34; do \
+	  echo "== $$t"; ./$$t || exit 1; done
+
+test-live: msearch
+	@if [ -z "$$MSEARCH_BRAVE_API_KEY" ]; then \
+	  echo "test-live: MSEARCH_BRAVE_API_KEY not set"; exit 2; fi
+	MSEARCH_PROVIDER=brave ./msearch "What is the WASI component model?"
+
+clean:
+	rm -f $(OBJ) msearch \
+	      tests/g0_scale \
+      tests/test_m0 tests/test_provider tests/test_url \
+      tests/test_db tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
+	      g0_capability.db tests/g0_capability.db \
+	      g0_scale_*.db g0_scale_*.db-journal
+
+# --- M2-G0 measurement tools ---
+
+tests/g0_scale: tests/g0_scale.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
+
+g0-capability:
+	@sh tests/g0_capability.sh
+
+g0-scale: tests/g0_scale
+	./tests/g0_scale
+
+g0: g0-capability g0-scale
+
+.PHONY: all clean test test-live g0 g0-capability g0-scale
