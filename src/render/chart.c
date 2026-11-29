@@ -2,8 +2,6 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char *BLOCKS = "▁▂▃▄▅▆▇█"; /* 8 levels */
-
 void sparkline(const double *vals, int n, char *out, size_t outsz) {
     size_t j = 0;
     if (n <= 0) { out[0] = 0; return; }

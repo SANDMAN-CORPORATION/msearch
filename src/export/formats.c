@@ -54,7 +54,6 @@ int export_md(sqlite3 *h, const char *file) {
     fputs("# msearch corpus report\n\n", f);
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h, SQL_ROWS, -1, &st, NULL) == SQLITE_OK) {
-        const char *last_url = NULL;
         char *cur = NULL;
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *url = (const char *)sqlite3_column_text(st, 0);

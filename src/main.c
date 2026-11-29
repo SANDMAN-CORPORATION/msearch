@@ -185,6 +185,17 @@ static int run_export(const char *mem_path, const char *file) {
     return 0;
 }
 
+static void welcome(void) {
+    printf(
+"\n"
+"  msearch — local-first web research\n"
+"  Ask a question; it searches the web and builds an offline index.\n"
+"\n"
+"  Type a question and press Enter. Blank line or Ctrl-D exits.\n"
+"  Commands: /help  /stats  /add <url>  /export  /quit\n"
+"\n");
+}
+
 static void usage(void) {
     printf(
 "msearch — local-first web research (Sandman Corporation)\n\n"
@@ -366,6 +377,7 @@ int main(int argc, char **argv) {
         }
         rc = cli_run_one(db, provider, buf, (volatile int *)&g_cancel);
     } else {
+        if (isatty(0)) welcome();
         rc = cli_run_loop(db, provider, (volatile int *)&g_cancel);
     }
 
