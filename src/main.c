@@ -16,6 +16,7 @@
 #include "export.h"
 #include "query.h"
 #include "url.h"
+#include "tui.h"
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
@@ -192,8 +193,7 @@ static int use_color(void) {
 
 static void welcome(void) {
     int c = use_color();
-    const char *G = c ? "\033[32m" : "", *C = c ? "\033[36m" : "",
-               *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
+    const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
     printf("\n");
     printf("  %s%s  msearch — local-first web research%s\n", B, C, R);
     printf("  Ask a question; it searches the web and builds an offline index.\n\n");
@@ -376,17 +376,34 @@ int main(int argc, char **argv) {
                 "Set MSEARCH_PROVIDER=stub for offline mode.\n");
     }
 
+    /* Full-screen TUI: msearch app | --tui */
+    if (argc >= 2 && (strcmp(argv[1], "app") == 0 || strcmp(argv[1], "--tui") == 0)) {
+        int rc = tui_run(db, provider, (volatile int *)&g_cancel);
+        provider->close(provider);
+        db_close(db);
+        curl_global_cleanup();
+        if (rc == 0) return 0;
+        /* fall through to classic on unsupported terminal */
+    }
+
+    /* --json anywhere → NDJSON; default human. */
+    int json = 0;
+    for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--json") == 0) json = 1;
+
     int rc;
     if (argc > 1) {
         char buf[4096]; buf[0] = 0;
+        int first = 1;
         for (int i = 1; i < argc; i++) {
-            if (i > 1) strncat(buf, " ", sizeof buf - strlen(buf) - 1);
+            if (strcmp(argv[i], "--json") == 0) continue;
+            if (!first) strncat(buf, " ", sizeof buf - strlen(buf) - 1);
             strncat(buf, argv[i], sizeof buf - strlen(buf) - 1);
+            first = 0;
         }
-        rc = cli_run_one(db, provider, buf, (volatile int *)&g_cancel);
+        rc = cli_run_one_ex(db, provider, buf, (volatile int *)&g_cancel, json);
     } else {
         if (isatty(0)) welcome();
-        rc = cli_run_loop(db, provider, (volatile int *)&g_cancel);
+        rc = cli_run_loop_ex(db, provider, (volatile int *)&g_cancel, json);
     }
 
     provider->close(provider);

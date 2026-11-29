@@ -97,7 +97,7 @@ echo "  it searches the web, fetches pages, and builds an offline index."
 echo ""
 if command -v msearch >/dev/null 2>&1 || [ -x "$BIN_DIR/msearch" ]; then
   echo "  ${G}Get started:${R}  ${C}msearch${R}"
-  echo "  ${G}Try:${R}          ${C}msearch \"what is the WASI component model?\"${R}"
+  echo "  ${G}Try:${R}          ${C}msearch \"who runs sandman corporation?\"${R}"
   echo "  ${G}Help:${R}         ${C}msearch help${R}"
 else
   echo "  ${Y}Add to PATH:${R}  ${C}export PATH=\"$BIN_DIR:\$PATH\"${R}"
