@@ -102,6 +102,8 @@ static int tui_emit(void *ctx, const agent_event_t *ev) {
 }
 
 static void run_query(ms_db_t *db, search_provider_t *provider, const char *text, sbuf_t *s) {
+    /* Clear previous results so the new query is not hidden. */
+    s->len = 0; if (s->buf) s->buf[0] = 0;
     /* Cache: return stored results (24h TTL) when present. */
     const char *pname = is_offline() ? "native" : "web";
     char cached[4096];
