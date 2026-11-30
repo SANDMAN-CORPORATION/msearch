@@ -1,10 +1,11 @@
-# msearch
+# Meta Search (msearch)
 
-**A local-first, deterministic web-research engine.** msearch turns a question into
-structured, inspectable research over a persistent, user-controlled corpus — no AI
-required, no cloud required.
+**A local-first meta-search & web crawler for data collection and research.** Meta Search
+turns a question into structured, inspectable research over a persistent, user-controlled
+corpus — crawling the Digital World (online) into Local Datasets (offline) for data science,
+research, and investigation. No AI required; no cloud required.
 
-> msearch is a product of **Sandman Corporation**.
+> Meta Search (command: `msearch`) is a product of **Sandman Corporation**.
 > Licensed under the **PolyForm Noncommercial License 1.0.0** — free for personal,
     educational, and noncommercial use. **Commercial use requires a paid license**
     (see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
@@ -41,7 +42,8 @@ and stores them in an offline, indexable corpus for research and data science.
 
 ## Install
 
-**One-shot bootstrapper (recommended)** — installs deps, builds, and prints next steps:
+**One-shot bootstrapper (recommended)** — clones (if needed), installs deps, builds,
+and installs the binary to `~/.local/bin` (override with `PREFIX`):
 
 ```sh
 # Linux / Termux / macOS

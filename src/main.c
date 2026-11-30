@@ -211,8 +211,8 @@ static void welcome(void) {
     int c = use_color();
     const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
     printf("\n");
-    printf("  %s%s  msearch — local-first web research%s\n", B, C, R);
-    printf("  Ask a question; it searches the web and builds an offline index.\n\n");
+    printf("  %s%s  Meta Search — local-first meta-search & web crawler%s\n", B, C, R);
+    printf("  Search the Digital World, crawl sites, build Local Datasets for research.\n\n");
     printf("  Type a question and press Enter. Blank line or Ctrl-D exits.\n");
     printf("  %sCommands:%s /help  /stats  /add <url>  /export  /quit\n\n", B, R);
 }
@@ -222,7 +222,7 @@ static void usage(void) {
     const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
     printf("%s%sUSAGE%s\n", B, C, R);
     printf(
-"msearch — local-first web research (Sandman Corporation)\n\n"
+"Meta Search — local-first meta-search & web crawler (Sandman Corporation)\n\n"
 "USAGE\n"
 "  msearch                       full-screen app (menu, charts)\n"
 "  msearch --cli                 classic developer CLI\n"

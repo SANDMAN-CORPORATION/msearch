@@ -5,9 +5,15 @@
 
 int ollama_available(void) {
     char out[256];
-    char *av[] = { "ollama", "list", NULL };
+    /* `command -v ollama` (POSIX) / `where ollama` (Windows) is more reliable
+       than `ollama list`, which can return non-zero when no models are pulled. */
+#ifdef _WIN32
+    char *av[] = { "where", "ollama", NULL };
+#else
+    char *av[] = { "sh", "-c", "command -v ollama", NULL };
+#endif
     int rc = msearch_run(av, out, sizeof out);
-    return rc == 0;
+    return rc == 0 && out[0] && strstr(out, "not found") == NULL;
 }
 
 int ollama_pull(const char *name, char *out, size_t outsz) {

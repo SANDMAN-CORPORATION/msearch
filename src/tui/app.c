@@ -97,7 +97,7 @@ static int tui_emit(void *ctx, const agent_event_t *ev) {
     if (!strcmp(t,"query_planned")) { jstr(pl,"perspective",v,sizeof v); jstr(pl,"query",st,sizeof st); sb_addf(s,"🔍 %s: %s", v, st); }
     else if (!strcmp(t,"result_ranked")) { jstr(pl,"title",v,sizeof v); jstr(pl,"url",u,sizeof u); long sc=jnum(pl,"rank_score"); sb_addf(s,"  %s  (score %ld)", v[0]?v:u, sc); sb_addf(s,"     %s", u); }
     else if (!strcmp(t,"completed")) { long n=jnum(pl,"results"),sr=jnum(pl,"sources"); jstr(pl,"status",st,sizeof st); sb_addf(s,"Done: %ld results from %ld sources (%s)", n, sr, st); }
-    else if (!strcmp(t,"error")) { jstr(pl,"message",v,sizeof v); sb_addf(s,"Error: %s", v[0]?v:"search failed"); }
+    else if (!strcmp(t,"error")) { const char *m=jstr(pl,"message",v,sizeof v); if(!m||!v[0]) m=jstr(pl,"errors",v,sizeof v); sb_addf(s,"Error: %s", (m&&v[0])?v:"search failed"); }
     return 0;
 }
 
