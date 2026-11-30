@@ -10,6 +10,8 @@
 #include "semantics.h"
 #include "report.h"
 #include "cache.h"
+#include "queue.h"
+#include "crawl.h"
 #include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
