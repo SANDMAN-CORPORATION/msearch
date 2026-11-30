@@ -17,8 +17,9 @@ Most search tools hide the work behind a generated answer. msearch makes the res
 queries, searches the web (keyless by default), fetches the top results, extracts passages,
 and stores them in an offline, indexable corpus for research and data science.
 
-- **Web-first, keyless** — default provider searches DuckDuckGo (no key) with a SearXNG
-  fallback; no account required.
+- **Crawler-first, local-first** — the autonomous crawler builds a persistent local
+  corpus; search runs over that corpus offline. Third-party search (SearXNG/Brave) is
+  optional, opt-in discovery for finding seed URLs, with a guided setup (`msearch guide`).
 - **Local-first** — every fetched page is stored in a persistent local corpus; later
   queries run offline against the index.
 - **Deterministic** — identical corpus + query produce identical, explainable rankings.
@@ -32,7 +33,10 @@ and stores them in an offline, indexable corpus for research and data science.
 
 - Deterministic multi-perspective query planning (`base`, `definition`, `implementation`, `research`).
 - Native FTS5 retrieval over a local corpus (works offline).
-- Explicit, SSRF-safe URL acquisition (`msearch add URL`) with HTML/JSON extraction.
+- Autonomous same-host crawler with a persistent, resumable frontier, bounded concurrency,
+  per-host politeness (robots + Crawl-delay), sitemap ingestion, and a real crawl-graph dataset.
+- Capability-based acquisition (`msearch add URL` / `msearch crawl URL`): HTML/JSON/XML/CSV/text
+  parsed to passages; PDF/binary stored raw with a parse status — nothing silently dropped.
 - Explainable ranking: `0.60·lexical + 0.20·phrase + 0.10·authority + 0.10·novelty`.
 - Evidence gating (≥3 passages, ≥2 independent groups, ≥2 scenarios).
 - Three modes: **rank**, **investigate** (fetch + extract + evidence), **research** (claims + gate).
@@ -76,9 +80,14 @@ convenience only — no network calls beyond your OS package manager.
 ## Usage
 
 ```sh
-msearch                       # interactive session
-msearch "What is the WASI component model?"   # one-shot: web search + rank
-msearch add https://example.com/page          # acquire a page into the corpus
+msearch                       # interactive session (first-run guided setup)
+msearch guide                 # configure optional discovery (SearXNG / Brave)
+msearch "What is the WASI component model?"   # one-shot: local search + rank
+msearch crawl https://example.com            # autonomous same-host crawl (foreground)
+msearch crawl https://example.com --depth 3 --max-pages 200 --workers 8
+msearch crawl --resume         # continue a pending frontier
+msearch crawl --status         # frontier + last-run overview
+msearch add https://example.com/page          # acquire a single page into the corpus
 msearch serve 8765            # local HTTP API on 127.0.0.1:8765
 msearch export corpus.json    # dump the corpus as JSON (data science)
 msearch promote https://example.com/page      # mark a source preferred
@@ -87,13 +96,15 @@ msearch forget https://example.com/page       # remove a link
 msearch recrawl https://example.com/page      # mark for recrawl
 ```
 
-The corpus lives at `~/.msearch/memory.db` (override with `MSEARCH_MEMORY`).
+The corpus lives at `~/.msearch/memory.db` (override with `MSEARCH_MEMORY`); optional
+discovery config lives at `~/.msearch/config` (mode 0600).
 
 ## Providers
 
-`MSEARCH_PROVIDER` selects the provider: `web` (default — DuckDuckGo → SearXNG fallback,
-keyless), `ddg` (DuckDuckGo only), `native`/`local` (offline FTS5 corpus), `stub` (offline
-fixtures), `brave` (needs `MSEARCH_BRAVE_API_KEY`), `searxng` (needs `MSEARCH_SEARXNG_URL`).
+`MSEARCH_PROVIDER` selects the provider: `native`/`local` (default — offline FTS5 corpus
+built by the crawler), `stub` (offline fixtures), `web` (DuckDuckGo → SearXNG discovery),
+`ddg`, `brave` (needs `MSEARCH_BRAVE_API_KEY`), `searxng` (needs `MSEARCH_SEARXNG_URL`).
+Run `msearch guide` for a guided, validating setup that writes `~/.msearch/config`.
 
 ## Modes
 
@@ -105,8 +116,13 @@ fixtures), `brave` (needs `MSEARCH_BRAVE_API_KEY`), `searxng` (needs `MSEARCH_SE
 
 ## HTTP API
 
-`GET http://127.0.0.1:8765/search?q=<query>&mode=rank` streams NDJSON events
-(`started`, `query_planned`, `result_ranked`, `page_fetched`, `claim_scored`, `completed`).
+- `GET http://127.0.0.1:8765/search?q=<query>&mode=rank` streams NDJSON events
+  (`started`, `query_planned`, `result_ranked`, `page_fetched`, `claim_scored`, `completed`).
+- `POST http://127.0.0.1:8765/crawl` with `{"url":...,"depth":4,"max_pages":500,"scope":"host"}`
+  enqueues a crawl (non-blocking, `202 Accepted`).
+- `GET http://127.0.0.1:8765/crawl/status` returns frontier counts
+  (`{"pending":..,"active":..,"done":..,"failed":..,"skipped":..}`).
+
 See [docs/HTTP_API.md](docs/HTTP_API.md).
 
 ## AI integration (optional)

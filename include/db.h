@@ -55,11 +55,52 @@ typedef struct {
     const char *path_key;           /* first path segment (source grouping) */
     const char *const *passages;    /* passage texts */
     size_t      passage_count;
+    /* Capability-based storage (v5). raw_body may be NULL when omitted (capped). */
+    const void *raw_body;           /* raw bytes (capped) or NULL */
+    size_t      raw_len;
+    int         parse_status;       /* 0=ok, 1=unsupported, 2=binary, 3=error */
+    const char *parse_note;         /* nullable human note */
 } corpus_page_t;
 
 int  db_corpus_open_rw(const char *path, ms_db_t **out);
 /* Returns 0 on success, 1 on duplicate canonical URL (no-op), -1 on error. */
 int  db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id);
 int  db_corpus_integrity_check(ms_db_t *db);
+
+/* ---- schema migration (v4 -> v5): frontier, host state, runs, robots, edges ---- */
+int  db_migrate(sqlite3 *h);
+
+/* ---- crawl frontier ---- */
+/* Insert a pending URL. Returns 1 if newly inserted, 0 if already known, -1 on error. */
+int  frontier_enqueue(ms_db_t *db, const char *url, int depth, double priority);
+/* Pop up to max pending URLs (oldest first), mark them active. Returns count. */
+int  frontier_pop_batch(ms_db_t *db, char urls[][1024], int depths[], int max);
+/* Set a URL's state (0=pending,1=active,2=done,3=failed,4=skipped). */
+int  frontier_set_state(ms_db_t *db, const char *url, int state, const char *err);
+/* Reset stale active -> pending (run on startup). Returns rows changed. */
+int  frontier_reset_active(ms_db_t *db);
+/* Count URLs in a given state. */
+int  frontier_count_state(ms_db_t *db, int state);
+
+/* ---- per-host politeness state ---- */
+int  host_state_get(ms_db_t *db, const char *host, int *delay_ms,
+                    long long *last_request, int *in_flight);
+int  host_state_set(ms_db_t *db, const char *host, int delay_ms,
+                    long long last_request, int in_flight);
+
+/* ---- robots cache ---- */
+/* Returns 1 if a cached body was copied, 0 if absent, -1 on error. */
+int  robots_cache_get(ms_db_t *db, const char *host, char *body, size_t cap,
+                      long long *fetched_at);
+int  robots_cache_put(ms_db_t *db, const char *host, const char *body);
+
+/* ---- crawl graph ---- */
+/* Insert an edge. Returns 1 if newly inserted, 0 if it existed, -1 on error. */
+int  edge_add(ms_db_t *db, const char *src_url, const char *dst_url);
+
+/* ---- crawl runs ---- */
+int  crawl_run_start(ms_db_t *db, const char *seed, long long *out_id);
+int  crawl_run_finish(ms_db_t *db, long long id, int pages, int added,
+                      const char *status);
 
 #endif

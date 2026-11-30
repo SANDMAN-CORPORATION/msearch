@@ -75,29 +75,54 @@ int export_md(sqlite3 *h, const char *file) {
     return 0;
 }
 
+typedef struct { char **v; size_t n, cap; } strvec;
+
+static int sv_index(strvec *s, const char *u) {
+    for (size_t i = 0; i < s->n; i++) if (strcmp(s->v[i], u) == 0) return (int)i;
+    if (s->n == s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 64;
+        char **p = realloc(s->v, nc * sizeof(char *));
+        if (!p) return -1;
+        s->v = p; s->cap = nc;
+    }
+    s->v[s->n] = strdup(u);
+    return (int)s->n++;
+}
+
 int export_graph(sqlite3 *h, const char *file) {
     FILE *f = fopen(file, "w");
     if (!f) return -1;
     fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
           "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\n"
           " <graph id=\"msearch\" edgedefault=\"directed\">\n", f);
+    strvec sv = {0};
     sqlite3_stmt *st = NULL;
-    /* nodes = links; edges = page->link containment (as self-loop avoided) */
-    if (sqlite3_prepare_v2(h, "SELECT id, canonical_url FROM link ORDER BY id", -1, &st, NULL) == SQLITE_OK) {
+    /* Collect distinct URLs from the real crawl graph. */
+    if (sqlite3_prepare_v2(h, "SELECT src_url,dst_url FROM edge ORDER BY id", -1, &st, NULL) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
-            fprintf(f, "  <node id=\"n%lld\"><data key=\"url\"></data></node>\n",
-                    (long long)sqlite3_column_int64(st, 0));
+            const char *a = (const char *)sqlite3_column_text(st, 0);
+            const char *b = (const char *)sqlite3_column_text(st, 1);
+            if (a) sv_index(&sv, a);
+            if (b) sv_index(&sv, b);
         }
         sqlite3_finalize(st);
     }
-    if (sqlite3_prepare_v2(h, "SELECT id, source_id FROM link ORDER BY id", -1, &st, NULL) == SQLITE_OK) {
+    for (size_t i = 0; i < sv.n; i++)
+        fprintf(f, "  <node id=\"n%zu\"><data key=\"url\">%s</data></node>\n", i, sv.v[i]);
+    int e = 0;
+    if (sqlite3_prepare_v2(h, "SELECT src_url,dst_url FROM edge ORDER BY id", -1, &st, NULL) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
-            long long id = sqlite3_column_int64(st, 0);
-            long long sid = sqlite3_column_int64(st, 1);
-            fprintf(f, "  <edge id=\"e%lld\" source=\"n%lld\" target=\"n%lld\"/>\n", id, sid, id);
+            const char *a = (const char *)sqlite3_column_text(st, 0);
+            const char *b = (const char *)sqlite3_column_text(st, 1);
+            int ia = a ? sv_index(&sv, a) : -1;
+            int ib = b ? sv_index(&sv, b) : -1;
+            if (ia >= 0 && ib >= 0)
+                fprintf(f, "  <edge id=\"e%d\" source=\"n%d\" target=\"n%d\"/>\n", e++, ia, ib);
         }
         sqlite3_finalize(st);
     }
+    for (size_t i = 0; i < sv.n; i++) free(sv.v[i]);
+    free(sv.v);
     fputs(" </graph>\n</graphml>\n", f);
     fclose(f);
     return 0;

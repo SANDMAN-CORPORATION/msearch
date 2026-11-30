@@ -101,14 +101,13 @@ search_provider_t *search_provider_web(void) {
 
 search_provider_t *search_provider_create(const char *name, ms_db_t *db) {
     if (!name) name = getenv("MSEARCH_PROVIDER");
-    if (!name || !name[0]) name = "web";                  /* web-first default (DDG→SearXNG) */
-    if (strcmp(name, "web")     == 0) return search_provider_web();
-    if (strcmp(name, "ddg")     == 0) return search_provider_ddg();
+    if (!name || !name[0]) name = "native";                 /* local-first: your crawled corpus */
     if (strcmp(name, "native")  == 0) return search_provider_native(db);
     if (strcmp(name, "local")   == 0) return search_provider_native(db); /* M2 §20 alias */
     if (strcmp(name, "stub")    == 0) return search_provider_stub();
     if (strcmp(name, "brave")   == 0) return search_provider_brave();
     if (strcmp(name, "searxng") == 0) return search_provider_searxng();
+    if (strcmp(name, "web")     == 0) return search_provider_web();   /* optional DDG→SearXNG discovery */
     if (strcmp(name, "ddg")     == 0) return search_provider_ddg();
     return NULL;
 }

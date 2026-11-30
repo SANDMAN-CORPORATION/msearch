@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "worker.h"
-#include "queue.h"
 #include "crawl.h"
+#include "db.h"
 #include "ms_compat.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,18 +26,16 @@ static void logline(const char *fmt, ...) {
     fclose(f);
 }
 
+/* Drain the persistent frontier (all pending URLs), not a JSON queue. */
 int worker_run_once(void) {
-    char url[1024];
-    if (!queue_pop(url, sizeof url)) return 0;
-    int rc = crawl_site(url, 2, 50, "default", 0, 0, 0);
-    logline("url=%s rc=%d", url, rc);
-    return 1;
+    int rc = crawl_drain(NULL, NULL, NULL, NULL);
+    logline("drain rc=%d", rc);
+    return rc == 0;
 }
 
 int worker_loop(void) {
-    int n = 0;
-    while (queue_count() > 0) { if (!worker_run_once()) break; n++; }
-    logline("worker done processed=%d remaining=%d", n, queue_count());
+    int n = worker_run_once() ? 1 : 0;
+    logline("worker done processed=%d", n);
     return n;
 }
 

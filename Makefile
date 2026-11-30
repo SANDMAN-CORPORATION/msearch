@@ -2,9 +2,23 @@ CC      ?= cc
 CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -D_DEFAULT_SOURCE -Iinclude -Ithird_party/jsmn
 LDLIBS  ?= -lsqlite3 -lcurl -lm
 
-# Windows (MinGW/MSYS) needs Winsock; POSIX does not.
+# libpsl (eTLD+1) and zlib (sitemap gzip) are optional; detect at build time.
+HAVE_LIBPSL := $(shell pkg-config --exists libpsl 2>/dev/null && echo 1)
+HAVE_ZLIB   := $(shell pkg-config --exists zlib 2>/dev/null && echo 1)
+ifdef HAVE_LIBPSL
+CFLAGS += -DHAVE_LIBPSL $(shell pkg-config --cflags libpsl)
+LDLIBS += $(shell pkg-config --libs libpsl)
+endif
+ifdef HAVE_ZLIB
+CFLAGS += -DHAVE_ZLIB
+LDLIBS += -lz
+endif
+
+# Windows (MinGW/MSYS) needs Winsock; POSIX needs pthreads.
 ifeq ($(OS),Windows_NT)
 LDLIBS += -lws2_32
+else
+LDLIBS += -pthread
 endif
 
 SRC := src/main.c src/agent.c src/protocol.c src/query.c src/rank.c \
@@ -16,8 +30,9 @@ SRC := src/main.c src/agent.c src/protocol.c src/query.c src/rank.c \
        src/relation/fingerprints.c src/model/provider.c src/server/http.c \
        src/export/formats.c src/query/overview.c src/render/chart.c src/tui/app.c \
        src/core/update.c src/core/net.c src/core/ollama.c \
-       src/core/semantics.c src/core/crawl.c src/core/queue.c src/core/report.c \
+       src/core/semantics.c src/core/crawl.c src/core/report.c \
        src/core/worker.c src/core/cache.c src/core/errors.c src/core/autofix.c \
+       src/core/guide.c \
        third_party/jsmn/jsmn.c
 OBJ := $(SRC:.c=.o)
 
@@ -40,18 +55,22 @@ tests/test_native_filter: tests/test_native_filter.c $(TESTOBJ)
 tests/test_extract:       tests/test_extract.c       $(TESTOBJ)
 tests/test_m34:           tests/test_m34.c           $(TESTOBJ)
 tests/test_chart:         tests/test_chart.c         src/render/chart.o
+tests/test_migrate:       tests/test_migrate.c       $(TESTOBJ)
+tests/test_frontier:      tests/test_frontier.c      $(TESTOBJ)
+tests/test_guide:         tests/test_guide.c         $(TESTOBJ)
 
 tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
-      tests/test_chart:
+      tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide:
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
-      tests/test_chart
+      tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide
 	@for t in tests/test_m0 tests/test_provider tests/test_url tests/test_db \
 	          tests/test_agent tests/test_native_filter tests/test_extract \
-	          tests/test_m34 tests/test_chart; do \
+	          tests/test_m34 tests/test_chart tests/test_migrate \
+	          tests/test_frontier tests/test_guide; do \
 	  echo "== $$t"; ./$$t || exit 1; done
 
 test-live: msearch
@@ -64,6 +83,8 @@ clean:
 	      tests/g0_scale \
       tests/test_m0 tests/test_provider tests/test_url \
       tests/test_db tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
+	      tests/test_migrate \
+	      tests/test_frontier tests/test_guide \
 	      g0_capability.db tests/g0_capability.db \
 	      g0_scale_*.db g0_scale_*.db-journal
 

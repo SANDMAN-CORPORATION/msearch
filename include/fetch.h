@@ -18,6 +18,14 @@ int fetch_url(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
               volatile int *cancel, char *err, size_t errsz);
 
+/* Test seam: install a fake fetcher (NULL restores the libcurl default).
+   Used by tests to exercise the crawler without network access. */
+typedef int (*fetch_fn_t)(const char *url, fetch_result_t *out,
+                          long timeout_ms, size_t max_bytes,
+                          volatile int *cancel, char *err, size_t errsz);
+void fetch_set_ops(fetch_fn_t fn);
+fetch_fn_t fetch_get_ops(void);
+
 void fetch_result_free(fetch_result_t *r);
 
 /* SSRF: returns 0 if host resolves only to public addresses, -1 otherwise. */

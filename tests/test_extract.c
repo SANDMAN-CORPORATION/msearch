@@ -42,6 +42,47 @@ int main(void) {
     CHECK(ur.passage_count == 0);
     extract_result_free(&ur);
 
+    /* XML: text nodes extracted. */
+    const char *xml = "<root><item>a sufficiently long xml text node value here</item></root>";
+    extract_result_t xr; int xs = -1; const char *xn = NULL;
+    CHECK(extract_content_ex("application/xml", (const unsigned char *)xml, strlen(xml),
+                             &xr, &xs, &xn) == 0);
+    CHECK(xr.passage_count >= 1);
+    CHECK(xs == 0);
+    extract_result_free(&xr);
+
+    /* CSV: each row becomes a passage. */
+    const char *csv = "name,role\nAlice,long enough role description for a passage\n";
+    extract_result_t cr; int cs = -1;
+    CHECK(extract_content_ex("text/csv", (const unsigned char *)csv, strlen(csv),
+                             &cr, &cs, NULL) == 0);
+    CHECK(cr.passage_count >= 1);
+    CHECK(cs == 0);
+    extract_result_free(&cr);
+
+    /* Plain text: paragraph extracted. */
+    const char *txt = "a sufficiently long plain text line that becomes a passage\n";
+    extract_result_t tr;
+    CHECK(extract_content_ex("text/plain", (const unsigned char *)txt, strlen(txt),
+                             &tr, NULL, NULL) == 0);
+    CHECK(tr.passage_count >= 1);
+    extract_result_free(&tr);
+
+    /* PDF: unsupported status, no passages, raw preserved by caller. */
+    extract_result_t pr; int ps = -1; const char *pn = NULL;
+    CHECK(extract_content_ex("application/pdf", (const unsigned char *)"%PDF-1.4", 8,
+                             &pr, &ps, &pn) == 0);
+    CHECK(pr.passage_count == 0);
+    CHECK(ps == 1);
+    extract_result_free(&pr);
+
+    /* Binary: binary status. */
+    extract_result_t br; int bs = -1;
+    CHECK(extract_content_ex("application/octet-stream", (const unsigned char *)"\x00\x01\x02", 3,
+                             &br, &bs, NULL) == 0);
+    CHECK(bs == 2);
+    extract_result_free(&br);
+
     printf(fails ? "test_extract: %d failures\n" : "test_extract: ok\n", fails);
     return fails ? 1 : 0;
 }

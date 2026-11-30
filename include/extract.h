@@ -14,6 +14,14 @@ int extract_content(const char *media_type,
                     const unsigned char *body, size_t len,
                     extract_result_t *out);
 
+/* Capability-based extraction with status.
+   parse_status: 0=ok, 1=unsupported, 2=binary, 3=error.
+   parse_note:   nullable human note (e.g. "raw truncated"). */
+int extract_content_ex(const char *media_type,
+                       const unsigned char *body, size_t len,
+                       extract_result_t *out,
+                       int *parse_status, const char **parse_note);
+
 void extract_result_free(extract_result_t *r);
 
 /* Extract up to max href values from HTML. Returns count. */

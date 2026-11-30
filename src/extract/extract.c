@@ -250,21 +250,100 @@ static void dedup(plist_t *l) {
     l->n = w;
 }
 
-int extract_content(const char *media_type, const unsigned char *body, size_t len,
-                    extract_result_t *out) {
+/* ---------- XML extraction (reuse tag-based passage collection) ---------- */
+static void xml_passages(const char *body, plist_t *l) {
+    /* XML has no <p>/<li>; collect text nodes between tags. */
+    char *buf = strdup(body);
+    if (!buf) return;
+    char cur[8192]; size_t cl = 0; cur[0] = 0;
+    char *p = buf;
+    while (*p) {
+        if (*p == '<') {
+            if (cl > 0) { cur[cl] = 0; add_candidate(l, cur); cl = 0; cur[0] = 0; }
+            char *e = strchr(p, '>');
+            p = e ? e + 1 : p + 1;
+            continue;
+        }
+        if (cl + 1 < sizeof cur) cur[cl++] = *p;
+        p++;
+    }
+    if (cl > 0) { cur[cl] = 0; add_candidate(l, cur); }
+    free(buf);
+}
+
+/* ---------- CSV/TSV extraction (each row -> one passage) ---------- */
+static void csv_passages(const char *body, plist_t *l) {
+    char *buf = strdup(body);
+    if (!buf) return;
+    char *save = NULL;
+    for (char *row = strtok_r(buf, "\r\n", &save); row; row = strtok_r(NULL, "\r\n", &save)) {
+        /* join columns with ", " */
+        char joined[8192]; size_t jl = 0; joined[0] = 0;
+        char *rs = NULL;
+        for (char *col = strtok_r(row, ",", &rs); col; col = strtok_r(NULL, ",", &rs)) {
+            char dec[2048]; decode_entities(col, dec, sizeof dec);
+            char norm[2048]; normalize_ws(dec, norm, sizeof norm);
+            int w = snprintf(joined + jl, sizeof joined - jl, "%s%s", jl ? ", " : "", norm);
+            if (w > 0) jl += (size_t)w;
+            if (jl >= sizeof joined - 1) break;
+        }
+        add_candidate(l, joined);
+    }
+    free(buf);
+}
+
+/* ---------- plain text extraction (paragraph per blank-line block) ---------- */
+static void text_passages(const char *body, plist_t *l) {
+    char *buf = strdup(body);
+    if (!buf) return;
+    char cur[8192]; size_t cl = 0; cur[0] = 0;
+    for (char *p = buf; ; p++) {
+        if (*p == '\n' || *p == '\0') {
+            if (cl > 0) { cur[cl] = 0; add_candidate(l, cur); cl = 0; cur[0] = 0; }
+            if (*p == '\0') break;
+        } else if (cl + 1 < sizeof cur) cur[cl++] = *p;
+    }
+    free(buf);
+}
+
+/* ---------- capability-based dispatch ---------- */
+int extract_content_ex(const char *media_type,
+                       const unsigned char *body, size_t len,
+                       extract_result_t *out,
+                       int *parse_status, const char **parse_note) {
     memset(out, 0, sizeof *out);
+    if (parse_status) *parse_status = 0;
+    if (parse_note) *parse_note = "";
+
     char *buf = malloc(len + 1);
-    if (!buf) return -1;
+    if (!buf) { if (parse_status) *parse_status = 3; return -1; }
     memcpy(buf, body, len); buf[len] = 0;
 
     plist_t l = {0};
     int kind = extract_classify(media_type);
-    if (kind == 0) {
-        char title[1024]; extract_title(buf, title, sizeof title);
-        if (title[0]) out->title = strdup(title);
-        html_passages(buf, &l);
-    } else if (kind == 1) {
-        json_passages(buf, &l);
+    switch (kind) {
+        case 0: { /* html */
+            char title[1024]; extract_title(buf, title, sizeof title);
+            if (title[0]) out->title = strdup(title);
+            html_passages(buf, &l);
+            break;
+        }
+        case 1: json_passages(buf, &l); break;   /* json */
+        case 3: xml_passages(buf, &l); break;     /* xml */
+        case 4: csv_passages(buf, &l); break;     /* csv/tsv */
+        case 5: text_passages(buf, &l); break;    /* text */
+        case 6: /* pdf: no built-in extractor; keep raw, mark unsupported */
+            if (parse_status) *parse_status = 1;
+            if (parse_note) *parse_note = "pdf extraction unavailable";
+            break;
+        case 7: /* binary */
+            if (parse_status) *parse_status = 2;
+            if (parse_note) *parse_note = "binary content";
+            break;
+        default: /* other */
+            if (parse_status) *parse_status = 1;
+            if (parse_note) *parse_note = "unsupported content type";
+            break;
     }
     free(buf);
 
@@ -272,6 +351,11 @@ int extract_content(const char *media_type, const unsigned char *body, size_t le
     out->passages = l.v;
     out->passage_count = l.n;
     return 0;
+}
+
+int extract_content(const char *media_type, const unsigned char *body, size_t len,
+                    extract_result_t *out) {
+    return extract_content_ex(media_type, body, len, out, NULL, NULL);
 }
 
 void extract_result_free(extract_result_t *r) {

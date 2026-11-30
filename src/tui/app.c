@@ -198,7 +198,7 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
                 if (ilen>0) {
                     if (sel==0) run_query(db,provider,input,&results);
                     else if (sel==1) { char msg[1200]; char *av[]={"msearch","add",input,NULL}; msearch_run(av,msg,sizeof msg); sb_add(&results,msg); }
-                    else if (sel==2) { char msg[1200]; queue_add(input); crawl_site(input, 2, 50, "default", 0, 0, g_cancel); snprintf(msg,sizeof msg,"crawled %s", input); sb_add(&results,msg); }
+                    else if (sel==2) { char msg[1200]; crawl_site(input, 4, 500, "default", 0, 0, g_cancel); snprintf(msg,sizeof msg,"crawled %s", input); sb_add(&results,msg); }
                     else if (sel==7) { char msg[1200]; int rc=ollama_pull(input,msg,sizeof msg); sb_addf(&results, rc==0?"pulled %s":"pull failed: %s", input, msg); }
                 }
                 ilen=0; input[0]=0; input_mode=0; draw(&results,sel,0,input); continue;

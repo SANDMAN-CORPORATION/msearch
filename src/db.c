@@ -5,6 +5,8 @@
 #include <string.h>
 #include <time.h>
 
+int db_migrate(sqlite3 *h);
+
 struct ms_db { sqlite3 *h; int memory_attached; };
 
 static int exec(sqlite3 *h, const char *sql) {
@@ -151,6 +153,7 @@ int db_memory_init(const char *path) {
             : "CREATE VIRTUAL TABLE passage_fts USING fts5(text, content='', tokenize='unicode61 tokenchars ''_-.''');";
         exec(h, fts);
     }
+    db_migrate(h);
     sqlite3_close(h);
     return 0;
 }
@@ -351,6 +354,7 @@ int db_corpus_open_rw(const char *path, ms_db_t **out) {
     }
     exec(d->h, "PRAGMA foreign_keys=ON;");
     exec(d->h, "PRAGMA busy_timeout=2500;");
+    db_migrate(d->h);
     d->memory_attached = 0;
     *out = d;
     return 0;
@@ -440,7 +444,8 @@ int db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id
 
     if (sqlite3_prepare_v2(db->h,
         "INSERT INTO page(link_id,final_url,title,status_code,content_type,bytes,"
-        " content_hash,discovered_via,fetched_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        " content_hash,discovered_via,fetched_at,raw_body,parse_status,parse_note)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         -1, &st, NULL) != SQLITE_OK) { exec(db->h, "ROLLBACK"); return -1; }
     sqlite3_bind_int64(st, 1, link_id);
     sqlite3_bind_text(st, 2, page->final_url, -1, SQLITE_STATIC);
@@ -451,6 +456,12 @@ int db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id
     sqlite3_bind_text(st, 7, page->content_hash, -1, SQLITE_STATIC);
     sqlite3_bind_text(st, 8, "manual", -1, SQLITE_STATIC);
     sqlite3_bind_int64(st, 9, now);
+    if (page->raw_body && page->raw_len)
+        sqlite3_bind_blob(st, 10, page->raw_body, (int)page->raw_len, SQLITE_STATIC);
+    else
+        sqlite3_bind_null(st, 10);
+    sqlite3_bind_int(st, 11, page->parse_status);
+    sqlite3_bind_text(st, 12, page->parse_note ? page->parse_note : "", -1, SQLITE_STATIC);
     if (sqlite3_step(st) != SQLITE_DONE) { sqlite3_finalize(st); exec(db->h, "ROLLBACK"); return -1; }
     sqlite3_finalize(st);
     int64_t page_id = sqlite3_last_insert_rowid(db->h);
@@ -493,4 +504,290 @@ int db_corpus_integrity_check(ms_db_t *db) {
         return -1;
     }
     return 0;
+}
+
+/* ---- schema migration v4 -> v5 ---- */
+
+static int col_exists(sqlite3 *h, const char *table, const char *col) {
+    char sql[128];
+    snprintf(sql, sizeof sql, "PRAGMA table_info(%s)", table);
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(st, 1);
+            if (name && strcmp(name, col) == 0) { found = 1; break; }
+        }
+        sqlite3_finalize(st);
+    }
+    return found;
+}
+
+int db_migrate(sqlite3 *h) {
+    if (!h) return -1;
+    if (exec(h, "BEGIN IMMEDIATE;") != 0) return -1;
+    if (exec(h,
+        "CREATE TABLE IF NOT EXISTS frontier("
+        " id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, depth INTEGER NOT NULL DEFAULT 0,"
+        " priority REAL NOT NULL DEFAULT 0.0, state INTEGER NOT NULL DEFAULT 0,"
+        " attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,"
+        " enqueued_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS crawl_host_state("
+        " host TEXT PRIMARY KEY, crawl_delay_ms INTEGER NOT NULL DEFAULT 0,"
+        " last_request_at INTEGER NOT NULL DEFAULT 0, in_flight INTEGER NOT NULL DEFAULT 0);") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS crawl_run("
+        " id INTEGER PRIMARY KEY, seed TEXT, started_at INTEGER NOT NULL,"
+        " finished_at INTEGER, pages INTEGER NOT NULL DEFAULT 0,"
+        " added INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'running');") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS robots_cache("
+        " host TEXT PRIMARY KEY, body TEXT, fetched_at INTEGER NOT NULL);") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS edge("
+        " id INTEGER PRIMARY KEY, src_url TEXT NOT NULL, dst_url TEXT NOT NULL,"
+        " first_seen INTEGER NOT NULL, UNIQUE(src_url,dst_url));") != 0) {
+        exec(h, "ROLLBACK;");
+        return -1;
+    }
+    if (!col_exists(h, "page", "raw_body"))
+        exec(h, "ALTER TABLE page ADD COLUMN raw_body BLOB;");
+    if (!col_exists(h, "page", "parse_status"))
+        exec(h, "ALTER TABLE page ADD COLUMN parse_status INTEGER NOT NULL DEFAULT 0;");
+    if (!col_exists(h, "page", "parse_note"))
+        exec(h, "ALTER TABLE page ADD COLUMN parse_note TEXT;");
+    exec(h, "UPDATE meta SET value='5' WHERE key='schema_version';");
+    if (exec(h, "COMMIT;") != 0) { exec(h, "ROLLBACK;"); return -1; }
+    return 0;
+}
+
+/* ---- frontier ---- */
+
+int frontier_enqueue(ms_db_t *db, const char *url, int depth, double priority) {
+    if (!db || !url) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "INSERT OR IGNORE INTO frontier(url,depth,priority,state,attempts,enqueued_at,updated_at)"
+        " VALUES(?,?,?,0,0,?,?)", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 2, depth);
+    sqlite3_bind_double(st, 3, priority);
+    sqlite3_bind_int64(st, 4, now);
+    sqlite3_bind_int64(st, 5, now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h) > 0 ? 1 : 0;
+}
+
+int frontier_pop_batch(ms_db_t *db, char urls[][1024], int depths[], int max) {
+    if (!db || !urls || max <= 0) return 0;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "SELECT id,url,depth FROM frontier WHERE state=0"
+        " ORDER BY depth ASC, priority DESC, enqueued_at ASC LIMIT ?",
+        -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_int(st, 1, max);
+    int n = 0;
+    while (n < max && sqlite3_step(st) == SQLITE_ROW) {
+        long long id = sqlite3_column_int64(st, 0);
+        const char *u = (const char *)sqlite3_column_text(st, 1);
+        int d = sqlite3_column_int(st, 2);
+        snprintf(urls[n], 1024, "%s", u ? u : "");
+        if (depths) depths[n] = d;
+        sqlite3_stmt *u2 = NULL;
+        if (sqlite3_prepare_v2(db->h,
+            "UPDATE frontier SET state=1,updated_at=? WHERE id=?", -1, &u2, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(u2, 1, now);
+            sqlite3_bind_int64(u2, 2, id);
+            sqlite3_step(u2);
+            sqlite3_finalize(u2);
+        }
+        n++;
+    }
+    sqlite3_finalize(st);
+    return n;
+}
+
+int frontier_set_state(ms_db_t *db, const char *url, int state, const char *err) {
+    if (!db || !url) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE frontier SET state=?1, last_error=?2, updated_at=?3,"
+        " attempts=attempts+?4 WHERE url=?5",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int(st, 1, state);
+    sqlite3_bind_text(st, 2, err ? err : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 3, now);
+    sqlite3_bind_int(st, 4, state == 3 ? 1 : 0);
+    sqlite3_bind_text(st, 5, url, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int frontier_reset_active(ms_db_t *db) {
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE frontier SET state=0,updated_at=? WHERE state=1", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? sqlite3_changes(db->h) : -1;
+}
+
+int frontier_count_state(ms_db_t *db, int state) {
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->h,
+        "SELECT COUNT(*) FROM frontier WHERE state=?", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int(st, 1, state);
+    int c = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) c = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    return c;
+}
+
+/* ---- per-host politeness ---- */
+
+int host_state_get(ms_db_t *db, const char *host, int *delay_ms,
+                   long long *last_request, int *in_flight) {
+    if (!db || !host) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->h,
+        "SELECT crawl_delay_ms,last_request_at,in_flight FROM crawl_host_state WHERE host=?",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, host, -1, SQLITE_STATIC);
+    int found = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        if (delay_ms) *delay_ms = sqlite3_column_int(st, 0);
+        if (last_request) *last_request = sqlite3_column_int64(st, 1);
+        if (in_flight) *in_flight = sqlite3_column_int(st, 2);
+        found = 1;
+    }
+    sqlite3_finalize(st);
+    return found ? 0 : 1;
+}
+
+int host_state_set(ms_db_t *db, const char *host, int delay_ms,
+                   long long last_request, int in_flight) {
+    if (!db || !host) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE crawl_host_state SET crawl_delay_ms=?,last_request_at=?,in_flight=? WHERE host=?",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int(st, 1, delay_ms);
+    sqlite3_bind_int64(st, 2, last_request);
+    sqlite3_bind_int(st, 3, in_flight);
+    sqlite3_bind_text(st, 4, host, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc == SQLITE_DONE && sqlite3_changes(db->h) > 0) return 0;
+    if (sqlite3_prepare_v2(db->h,
+        "INSERT INTO crawl_host_state(host,crawl_delay_ms,last_request_at,in_flight)"
+        " VALUES(?,?,?,?)", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, host, -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 2, delay_ms);
+    sqlite3_bind_int64(st, 3, last_request);
+    sqlite3_bind_int(st, 4, in_flight);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+/* ---- robots cache ---- */
+
+int robots_cache_get(ms_db_t *db, const char *host, char *body, size_t cap,
+                     long long *fetched_at) {
+    if (!db || !host || !body || cap == 0) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->h,
+        "SELECT body,fetched_at FROM robots_cache WHERE host=?", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_text(st, 1, host, -1, SQLITE_STATIC);
+    int found = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const char *b = (const char *)sqlite3_column_text(st, 0);
+        snprintf(body, cap, "%s", b ? b : "");
+        if (fetched_at) *fetched_at = sqlite3_column_int64(st, 1);
+        found = 1;
+    }
+    sqlite3_finalize(st);
+    return found ? 1 : 0;
+}
+
+int robots_cache_put(ms_db_t *db, const char *host, const char *body) {
+    if (!db || !host) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "INSERT OR REPLACE INTO robots_cache(host,body,fetched_at) VALUES(?,?,?)",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, host, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, body ? body : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 3, now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+/* ---- crawl graph ---- */
+
+int edge_add(ms_db_t *db, const char *src_url, const char *dst_url) {
+    if (!db || !src_url || !dst_url) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "INSERT OR IGNORE INTO edge(src_url,dst_url,first_seen) VALUES(?,?,?)",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, src_url, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, dst_url, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 3, now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h) > 0 ? 1 : 0;
+}
+
+/* ---- crawl runs ---- */
+
+int crawl_run_start(ms_db_t *db, const char *seed, long long *out_id) {
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "INSERT INTO crawl_run(seed,started_at,status) VALUES(?,?, 'running')",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, seed ? seed : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    if (out_id) *out_id = sqlite3_last_insert_rowid(db->h);
+    return 0;
+}
+
+int crawl_run_finish(ms_db_t *db, long long id, int pages, int added,
+                     const char *status) {
+    if (!db || id <= 0) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE crawl_run SET finished_at=?,pages=?,added=?,status=? WHERE id=?",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, now);
+    sqlite3_bind_int(st, 2, pages);
+    sqlite3_bind_int(st, 3, added);
+    sqlite3_bind_text(st, 4, status ? status : "done", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 5, id);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
 }

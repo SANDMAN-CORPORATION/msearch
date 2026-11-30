@@ -44,7 +44,7 @@ static char *normalize_media_type(const char *ct) {
     return j ? strdup(buf) : NULL;
 }
 
-int fetch_url(const char *url, fetch_result_t *out,
+static int fetch_url_curl(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
               volatile int *cancel, char *err, size_t errsz) {
     memset(out, 0, sizeof *out);
@@ -148,6 +148,12 @@ int fetch_url(const char *url, fetch_result_t *out,
                 snprintf(err, errsz, "cross-host redirect rejected");
                 return -1;
             }
+            /* Per-hop SSRF: re-validate the effective host (covers same-host
+               redirects that resolve to a private address). */
+            if (h2[0] && ssrf_host_allowed(h2, err, errsz) != 0) {
+                curl_url_cleanup(u2); free(b.data);
+                return -1;
+            }
             curl_url_cleanup(u2);
         }
     }
@@ -172,3 +178,15 @@ void fetch_result_free(fetch_result_t *r) {
     free(r->body); free(r->content_hash);
     memset(r, 0, sizeof *r);
 }
+
+/* ---- test seam: dispatch through an installable fetcher ---- */
+static fetch_fn_t g_fetch = fetch_url_curl;
+
+int fetch_url(const char *url, fetch_result_t *out,
+              long timeout_ms, size_t max_bytes,
+              volatile int *cancel, char *err, size_t errsz) {
+    return g_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz);
+}
+
+void fetch_set_ops(fetch_fn_t fn) { g_fetch = fn ? fn : fetch_url_curl; }
+fetch_fn_t fetch_get_ops(void) { return g_fetch; }

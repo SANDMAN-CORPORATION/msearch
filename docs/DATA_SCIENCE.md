@@ -30,6 +30,7 @@ Then query with DuckDB/pandas/Polars, or point a BI tool at the parquet.
 msearch stats              # overview: counts, top hosts (bar), passages/page (sparkline)
 msearch query "wasi"       # deterministic FTS over passages + sources
 msearch graph              # near-duplicate clusters (SimHash, hamming<=3)
+msearch export graph corpus.graphml  # real crawl graph (src->dst edges)
 ```
 
 ## Visualization

@@ -44,11 +44,34 @@ GET /search?q=<url-encoded query>&mode=<rank|investigate|research>
 | `completed` | Terminal status (`ranked`/`answered`/`insufficient_evidence`/`search_failed`/`budget_exhausted`/`cancelled`). |
 | `error` | A provider/retrieval error. |
 
+## Crawl control
+
+```
+POST /crawl
+Content-Type: application/json
+
+{"url":"https://example.com","depth":4,"max_pages":500,"scope":"host"}
+```
+
+Enqueues a seed into the persistent frontier and returns immediately (`202 Accepted`).
+`scope` is `host` (default) or `domain` (eTLD+1). The crawl runs in a background worker;
+poll status below.
+
+```
+GET /crawl/status
+```
+
+```json
+{"pending":12,"active":1,"done":340,"failed":3,"skipped":8}
+```
+
 ## Examples
 
 ```sh
 curl "http://127.0.0.1:8765/search?q=wasi"
 curl "http://127.0.0.1:8765/search?q=wasi&mode=investigate"
+curl -X POST "http://127.0.0.1:8765/crawl" -d '{"url":"https://example.com","depth":3}'
+curl "http://127.0.0.1:8765/crawl/status"
 ```
 
 ## Notes

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,28 @@
 #include "autofix.h"
 #include "net.h"
 #include "ollama.h"
+#include "guide.h"
+
+static void env_set(const char *k, const char *v) {
+#ifdef _WIN32
+    (void)k; (void)v;
+#else
+    if (k && v && *v) setenv(k, v, 1);
+#endif
+}
+
+static long corpus_page_count(const char *mem_path) {
+    ms_db_t *db = NULL;
+    if (db_corpus_open_rw(mem_path, &db) != 0) return -1;
+    sqlite3_stmt *st = NULL;
+    long c = 0;
+    if (sqlite3_prepare_v2(db_handle(db), "SELECT COUNT(*) FROM page", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) c = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
+    db_close(db);
+    return c;
+}
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
@@ -60,7 +83,10 @@ static int run_add(const char *mem_path, const char *url) {
     if (g_cancel) { fetch_result_free(&fr); db_close(db); fprintf(stderr, "cancelled\n"); return 1; }
 
     extract_result_t er;
-    if (extract_content(fr.content_type, fr.body, fr.body_len, &er) != 0) {
+    int parse_status = 0;
+    const char *parse_note = "";
+    if (extract_content_ex(fr.content_type, fr.body, fr.body_len, &er,
+                           &parse_status, &parse_note) != 0) {
         fprintf(stderr, "msearch add: extraction failed\n");
         fetch_result_free(&fr); db_close(db); return 1;
     }
@@ -101,6 +127,15 @@ static int run_add(const char *mem_path, const char *url) {
     page.path_key = path_key;
     page.passages = (const char *const *)er.passages;
     page.passage_count = er.passage_count;
+    size_t raw_max = 4u * 1024u * 1024u;
+    const char *rma = getenv("MSEARCH_RAW_MAX_BYTES");
+    if (rma && *rma) raw_max = (size_t)strtoull(rma, NULL, 10);
+    size_t rawlen = fr.body_len;
+    if (rawlen > raw_max) { rawlen = raw_max; parse_note = "raw truncated"; }
+    page.raw_body = fr.body;
+    page.raw_len = rawlen;
+    page.parse_status = parse_status;
+    page.parse_note = parse_note;
 
     int64_t page_id = 0;
     int ac = db_acquire_page(db, &page, &page_id);
@@ -230,7 +265,10 @@ static void usage(void) {
 "  msearch --json \"question\"     one-shot NDJSON (scripts)\n"
 "  msearch --yes                 auto-confirm autofix (non-interactive)\n"
 "  msearch add <url>             fetch a page into the corpus\n"
-"  msearch crawl <url>           crawl a site (same-host) into Local Datasets\n"
+ "  msearch crawl <url>           crawl a site (same-host) into Local Datasets\n"
+ "  msearch crawl --resume        continue a pending frontier\n"
+ "  msearch crawl --status        frontier + last-run overview\n"
+ "  msearch guide                 configure optional discovery (SearXNG / Brave)\n"
 "  msearch update                pull latest + rebuild\n"
 "  msearch report                write a session report\n"
 "  msearch serve [port]          local HTTP API (default 8765)\n"
@@ -241,10 +279,92 @@ static void usage(void) {
 "  msearch promote|policy|forget|recrawl <url> [arg]\n"
 "  msearch doctor                environment check\n"
 "  msearch help | version\n\n"
-"Providers: MSEARCH_PROVIDER=web|ddg|native|stub|brave|searxng (default: web)\n"
+ "Providers: MSEARCH_PROVIDER=native|local|stub|web|ddg|brave|searxng (default: native)\n"
 "Modes:     Digital World (online) / Local Datasets (offline) — auto-detected\n"
 "Corpus:    ~/.msearch/memory.db (override: MSEARCH_MEMORY)\n"
 "Docs:      docs/USER_GUIDE.md\n");
+}
+
+static void crawl_progress_print(const crawl_progress_t *p, void *ctx) {
+    (void)ctx;
+    fprintf(stderr, "\r[crawl] %d pages (%d added, %d skipped) %.1f/s in-flight=%d   ",
+            p->total, p->added, p->skipped, p->pages_per_sec, p->in_flight);
+    fflush(stderr);
+}
+
+static int crawl_status(const char *mem_path) {
+    ms_db_t *db = NULL;
+    if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); return 1; }
+    printf("frontier: pending=%d active=%d done=%d failed=%d skipped=%d\n",
+           frontier_count_state(db, 0), frontier_count_state(db, 1),
+           frontier_count_state(db, 2), frontier_count_state(db, 3),
+           frontier_count_state(db, 4));
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db_handle(db),
+        "SELECT id,seed,status,pages,added FROM crawl_run ORDER BY id DESC LIMIT 1",
+        -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW)
+            printf("last run #%lld status=%s pages=%d added=%d seed=%s\n",
+                   (long long)sqlite3_column_int64(st, 0),
+                   (const char *)sqlite3_column_text(st, 2),
+                   sqlite3_column_int(st, 3), sqlite3_column_int(st, 4),
+                   (const char *)sqlite3_column_text(st, 1));
+        else
+            printf("no crawl runs yet\n");
+        sqlite3_finalize(st);
+    }
+    db_close(db);
+    return 0;
+}
+
+static int run_crawl(const char *mem_path, int argc, char **argv) {
+    const char *url = "";
+    int background = 0, resume = 0, status = 0;
+    crawl_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.scope = "host";
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--background")) background = 1;
+        else if (!strcmp(argv[i], "--resume")) resume = 1;
+        else if (!strcmp(argv[i], "--status")) status = 1;
+        else if (!strcmp(argv[i], "--allow-external")) cfg.allow_external = 1;
+        else if (!strcmp(argv[i], "--skip-near-dup")) cfg.skip_near_dup = 1;
+        else if (!strcmp(argv[i], "--depth") && i + 1 < argc) cfg.max_depth = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-pages") && i + 1 < argc) cfg.max_pages = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--workers") && i + 1 < argc) cfg.workers = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--scope") && i + 1 < argc) cfg.scope = argv[++i];
+        else if (!url[0]) url = argv[i];
+    }
+    if (cfg.max_depth <= 0) cfg.max_depth = 4;
+    if (cfg.max_pages <= 0) cfg.max_pages = 500;
+    if (cfg.workers <= 0) cfg.workers = 6;
+    if (!cfg.scope) cfg.scope = "host";
+
+    volatile int *cancel = (volatile int *)&g_cancel;
+    if (status) return crawl_status(mem_path);
+    if (resume) return crawl_drain(&cfg, crawl_progress_print, NULL, cancel);
+    if (!url[0]) {
+        printf("usage: msearch crawl <url> [--depth N] [--max-pages N] [--workers N]\n"
+               "       [--scope host|domain] [--allow-external] [--skip-near-dup]\n"
+               "       [--background] [--resume | --status]\n");
+        return 1;
+    }
+#ifndef _WIN32
+    if (background) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            FILE *lf = fopen(".devx/crawl.lock", "w");
+            if (lf) { fprintf(lf, "%d", (int)getpid()); fclose(lf); }
+            crawl_drain(&cfg, NULL, NULL, cancel);
+            remove(".devx/crawl.lock");
+            _exit(0);
+        }
+        printf("crawling %s in background (worker pid %d)\n", url, (int)pid);
+        return 0;
+    }
+#endif
+    return crawl_site_ex(url, &cfg, crawl_progress_print, NULL, cancel);
 }
 
 int main(int argc, char **argv) {
@@ -305,10 +425,38 @@ int main(int argc, char **argv) {
         printf("  model:     %s\n", getenv("MSEARCH_MODEL_URL") ? "configured" : "disabled (deterministic)");
         printf("  online:    %s\n", net_online() ? "yes (Digital World)" : "no (Local Datasets)");
         printf("  ollama:    %s\n", ollama_available() ? "available" : "not installed");
-        printf("  worker:    %s · queue %d\n", worker_alive() ? "running" : "idle", queue_count());
+        printf("  worker:    %s\n", worker_alive() ? "running" : "idle");
         printf("  cache:     24h TTL in corpus\n");
+        printf("  crawler:   workers=%s depth=%s max_pages=%s scope=%s\n",
+               getenv("MSEARCH_CRAWL_WORKERS") ? getenv("MSEARCH_CRAWL_WORKERS") : "6",
+               getenv("MSEARCH_CRAWL_DEPTH") ? getenv("MSEARCH_CRAWL_DEPTH") : "4",
+               getenv("MSEARCH_CRAWL_MAX_PAGES") ? getenv("MSEARCH_CRAWL_MAX_PAGES") : "500",
+               "host");
+        printf("  caps:      pthreads=%s libpsl=%s zlib=%s pdf=%s\n",
+#ifdef _WIN32
+               "serial",
+#else
+               "yes",
+#endif
+#ifdef HAVE_LIBPSL
+               "yes",
+#else
+               "no",
+#endif
+#ifdef HAVE_ZLIB
+               "yes",
+#else
+               "no",
+#endif
+               "no (raw stored)");
         curl_global_cleanup();
         return 0;
+    }
+    /* msearch guide — first-run / re-run discovery setup. */
+    if (argc >= 2 && strcmp(argv[1], "guide") == 0) {
+        int rc = guide_run(mem_path, assume_yes);
+        curl_global_cleanup();
+        return rc;
     }
     /* No args + non-TTY: show usage instead of blocking on stdin. */
     if (argc < 2 && !isatty(0)) {
@@ -385,6 +533,16 @@ int main(int argc, char **argv) {
     LOGI("memory.db = %s  (attached=%s)\n", mem_path, mem_ok ? "ro" : "unavailable");
     LOGI("session db = :memory:  (fresh)\n");
 
+    /* Wire ~/.msearch/config into env (precedence: flags > env > file > default). */
+    {
+        ms_config_t cfg;
+        if (config_load(&cfg)) {
+            if (!getenv("MSEARCH_PROVIDER") && cfg.provider[0]) env_set("MSEARCH_PROVIDER", cfg.provider);
+            if (!getenv("MSEARCH_SEARXNG_URL") && cfg.searxng_url[0]) env_set("MSEARCH_SEARXNG_URL", cfg.searxng_url);
+            if (!getenv("MSEARCH_BRAVE_API_KEY") && cfg.brave_api_key[0]) env_set("MSEARCH_BRAVE_API_KEY", cfg.brave_api_key);
+        }
+    }
+
     /* M1 §41: provider created once per session. */
     search_provider_t *provider = search_provider_create(NULL, db);
     if (!provider) {
@@ -404,34 +562,19 @@ int main(int argc, char **argv) {
                 "Set MSEARCH_PROVIDER=stub for offline mode.\n");
     }
 
-    /* msearch crawl <url> — enqueue + background worker (same-host, depth 2, max 50). */
+    /* msearch crawl <url> — persistent frontier crawler (foreground by default). */
     if (argc >= 2 && strcmp(argv[1], "crawl") == 0) {
-        const char *url = argc >= 3 ? argv[2] : "";
-        if (!url[0]) { printf("usage: msearch crawl <url>\n"); curl_global_cleanup(); return 1; }
-        queue_add(url);
-#ifndef _WIN32
-        pid_t pid = fork();
-        if (pid == 0) {
-            setsid();
-            FILE *lf = fopen(".devx/crawl.lock", "w");
-            if (lf) { fprintf(lf, "%d", (int)getpid()); fclose(lf); }
-            worker_loop();
-            remove(".devx/crawl.lock");
-            _exit(0);
-        }
-        printf("queued %s (worker pid %d)\n", url, (int)pid);
-#else
-        worker_loop();
-        printf("crawled %s\n", url);
-#endif
-        provider->close(provider); db_close(db); curl_global_cleanup();
-        return 0;
+        int rc = run_crawl(mem_path, argc, argv);
+        provider->close(provider);
+        db_close(db);
+        curl_global_cleanup();
+        return rc;
     }
 
-    /* msearch worker — drain the crawl queue in the foreground. */
+    /* msearch worker — drain the persistent frontier in the foreground. */
     if (argc >= 2 && strcmp(argv[1], "worker") == 0) {
         int n = worker_loop();
-        printf("worker processed %d item(s); remaining %d\n", n, queue_count());
+        printf("worker processed %d drain(s)\n", n);
         provider->close(provider); db_close(db); curl_global_cleanup();
         return 0;
     }
@@ -501,7 +644,13 @@ int main(int argc, char **argv) {
         if (isatty(0)) welcome();
         rc = cli_run_loop_ex(db, provider, (volatile int *)&g_cancel, json);
     } else {
-        /* no args + TTY → full-screen TUI app */
+        /* no args + TTY → first-run guided setup, then full-screen TUI app */
+        ms_config_t cfg;
+        int has_cfg = config_load(&cfg);
+        if (!has_cfg && !getenv("MSEARCH_PROVIDER") && isatty(0) &&
+            corpus_page_count(mem_path) == 0) {
+            guide_run(mem_path, 0);
+        }
         rc = tui_run(db, provider, (volatile int *)&g_cancel);
         if (rc != 0) { if (isatty(0)) welcome(); rc = cli_run_loop_ex(db, provider, (volatile int *)&g_cancel, json); }
     }

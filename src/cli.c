@@ -70,9 +70,15 @@ static void render_event(const agent_event_t *ev, const char *payload) {
         long s = json_num(payload, "sources");
         char st[64]; json_str(payload, "status", st, sizeof st);
         printf("\n%sDone:%s %ld results from %ld sources (%s)\n\n", G, R, n, s, st);
+        if (n == 0)
+            printf("%sLocal Datasets empty. Seed the corpus first:%s\n"
+                   "  msearch crawl <url>      # autonomous same-host crawl\n"
+                   "  msearch add <url>        # single page\n"
+                   "Optional web discovery: msearch guide  (SearXNG / Brave)\n\n", Y, R);
     } else if (strcmp(t, "error") == 0) {
         char m[512]; json_str(payload, "message", m, sizeof m);
         printf("%sError: %s%s\n", Y, m[0] ? m : "search failed", R);
+        printf("%sHint:%s configure discovery with 'msearch guide', or seed with 'msearch crawl <url>'.\n\n", Y, R);
     }
     /* started / search_started / search_completed are intentionally quiet in human mode */
 }
