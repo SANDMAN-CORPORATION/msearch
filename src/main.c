@@ -25,6 +25,8 @@
 #include "cache.h"
 #include "errors.h"
 #include "autofix.h"
+#include "net.h"
+#include "ollama.h"
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
