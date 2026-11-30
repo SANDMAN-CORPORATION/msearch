@@ -137,9 +137,23 @@ static void run_query(ms_db_t *db, search_provider_t *provider, const char *text
     ar.max_seconds=pr.max_seconds; ar.max_bytes=pr.max_bytes; ar.use_memory=pr.use_memory;
     ar.model_enabled=pr.model_enabled;
     agent_run(a,&ar,tui_emit,s);
-    protocol_free_request(&pr);
     agent_destroy(a);
     if (np) np->close(np);
+    /* Fallback: if the Digital World returned nothing, try Local Datasets. */
+    if (!is_offline() && s->len == 0) {
+        search_provider_t *np2 = search_provider_create("native", db);
+        if (np2) {
+            agent_t *a2 = agent_create(db, np2);
+            if (a2) {
+                agent_set_cancel_flag(a2, g_cancel);
+                agent_request_t ar2 = ar; ar2.mode = MS_MODE_RANK;
+                agent_run(a2, &ar2, tui_emit, s);
+                agent_destroy(a2);
+            }
+            np2->close(np2);
+        }
+    }
+    protocol_free_request(&pr);
     g_queries++;
     g_sources = (int)s->len;
     if (s->buf && s->buf[0]) cache_put(pname, text, s->buf);
