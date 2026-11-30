@@ -63,7 +63,7 @@ static const char *MENU[] = {"Search","Add URL","Crawl","Stats","Graph","Export"
 
 static int g_offline = -1; /* -1 auto, 0 online, 1 offline */
 static volatile int *g_cancel = 0;
-static int g_queries = 0, g_sources = 0;
+static int g_queries = 0, g_sources = 0, g_help = 0;
 static int is_offline(void) { return g_offline==1 || (g_offline==-1 && !net_online()); }
 
 static void draw(sbuf_t *s, int sel, int input_mode, const char *input) {
@@ -71,6 +71,10 @@ static void draw(sbuf_t *s, int sel, int input_mode, const char *input) {
     printf("  \033[1;36m msearch \033[0m · local-first web research · ↑/↓ select · Enter run · q quit\n");
     printf("  ─────────────────────────────────────────────\n");
     if (input_mode) printf("  %s> %s\033[0m\n", pc_c(), input);
+    else if (g_help) {
+        printf("  Search · Add URL · Crawl · Stats · Graph · Export · Update · AI · Online/Offline · Quit\n");
+        printf("  ↑/↓ select · Enter run · ? help · q quit\n");
+    }
     else for (int i = 0; i < NMENU; i++)
         printf("  %s %s\n", i==sel ? "\033[1;36m❯\033[0m" : " ", i==sel ? pc_b(MENU[i]) : MENU[i]);
     printf("  ─────────────────────────────────────────────\n");
@@ -186,6 +190,7 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
             continue;
         }
         if (ch=='q') break;
+        if (ch=='?') { g_help = !g_help; draw(&results,sel,0,input); continue; }
         if (ch==27) {
             char b1,b2; if (read(0,&b1,1)<=0) break; if (read(0,&b2,1)<=0) break;
             if (b1=='['&&b2=='A'){ sel=(sel+NMENU-1)%NMENU; draw(&results,sel,0,input); }

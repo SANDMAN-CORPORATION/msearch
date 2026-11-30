@@ -299,8 +299,12 @@ int main(int argc, char **argv) {
             "posix");
 #endif
         printf("  corpus:    %s\n", mem_path);
-        printf("  provider:  %s\n", getenv("MSEARCH_PROVIDER") ? getenv("MSEARCH_PROVIDER") : "web (default)");
+        printf("  provider:  %s\n", getenv("MSEARCH_PROVIDER") ? getenv("MSEARCH_PROVIDER") : "native (default)");
         printf("  model:     %s\n", getenv("MSEARCH_MODEL_URL") ? "configured" : "disabled (deterministic)");
+        printf("  online:    %s\n", net_online() ? "yes (Digital World)" : "no (Local Datasets)");
+        printf("  ollama:    %s\n", ollama_available() ? "available" : "not installed");
+        printf("  worker:    %s · queue %d\n", worker_alive() ? "running" : "idle", queue_count());
+        printf("  cache:     24h TTL in corpus\n");
         curl_global_cleanup();
         return 0;
     }
