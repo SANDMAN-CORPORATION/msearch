@@ -345,21 +345,7 @@ int main(int argc, char **argv) {
         if (argc < 4) { fprintf(stderr, "usage: msearch export <json|csv|md|graph|bib> <file>\n"); curl_global_cleanup(); return 1; }
         const char *fmt = argv[2];
         const char *file = argv[3];
-    /* Local deterministic queries + viz. msearch stats|query|graph. */
-    if (argc >= 2 && (strcmp(argv[1],"stats")==0 || strcmp(argv[1],"query")==0 || strcmp(argv[1],"graph")==0)) {
         ms_db_t *db = NULL;
-        if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
-        sqlite3 *h = db_handle(db);
-        int rc;
-        if (strcmp(argv[1],"stats")==0) rc = cmd_stats(h, stdout);
-        else if (strcmp(argv[1],"graph")==0) rc = cmd_graph(h, stdout);
-        else rc = cmd_query(h, argc >= 3 ? argv[2] : "", stdout);
-        db_close(db);
-        curl_global_cleanup();
-        return rc;
-    }
-
-    ms_db_t *db = NULL;
         if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
         sqlite3 *h = db_handle(db);
         int rc;
@@ -372,6 +358,20 @@ int main(int argc, char **argv) {
         db_close(db);
         curl_global_cleanup();
         if (rc == 0) printf("exported %s to %s\n", fmt, file);
+        return rc;
+    }
+
+    /* Local deterministic queries + viz. msearch stats|query|graph. */
+    if (argc >= 2 && (strcmp(argv[1],"stats")==0 || strcmp(argv[1],"query")==0 || strcmp(argv[1],"graph")==0)) {
+        ms_db_t *db = NULL;
+        if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
+        sqlite3 *h = db_handle(db);
+        int rc;
+        if (strcmp(argv[1],"stats")==0) rc = cmd_stats(h, stdout);
+        else if (strcmp(argv[1],"graph")==0) rc = cmd_graph(h, stdout);
+        else rc = cmd_query(h, argc >= 3 ? argv[2] : "", stdout);
+        db_close(db);
+        curl_global_cleanup();
         return rc;
     }
 
