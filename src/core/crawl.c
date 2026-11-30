@@ -38,7 +38,6 @@ int crawl_site(const char *seed, int max_depth, int max_pages, const char *datas
     (void)dataset; (void)ctx;
     ms_db_t *db = NULL;
     if (db_corpus_open_rw(getenv("MSEARCH_MEMORY") ? getenv("MSEARCH_MEMORY") : "memory.db", &db) != 0) return 1;
-    sqlite3 *h = db_handle(db);
 
     char canon[1024];
     if (url_canonicalize(seed, canon, sizeof canon) != 0) { db_close(db); return 1; }

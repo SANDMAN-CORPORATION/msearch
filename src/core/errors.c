@@ -1,6 +1,7 @@
 #include "errors.h"
 #include "ms_compat.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int ms_use_color(void) {
