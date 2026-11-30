@@ -23,6 +23,8 @@
 #include "report.h"
 #include "worker.h"
 #include "cache.h"
+#include "errors.h"
+#include "autofix.h"
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
@@ -197,6 +199,12 @@ static int use_color(void) {
     return isatty(1) && t && strcmp(t, "dumb") != 0;
 }
 
+static int fail(const ms_error_t *e, int assume_yes) {
+    ms_error_render(e);
+    ms_autofix(e, assume_yes);
+    return 1;
+}
+
 static void welcome(void) {
     int c = use_color();
     const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
@@ -218,6 +226,7 @@ static void usage(void) {
 "  msearch --cli                 classic developer CLI\n"
 "  msearch \"question\"            one-shot: web search + rank\n"
 "  msearch --json \"question\"     one-shot NDJSON (scripts)\n"
+"  msearch --yes                 auto-confirm autofix (non-interactive)\n"
 "  msearch add <url>             fetch a page into the corpus\n"
 "  msearch crawl <url>           crawl a site (same-host) into Local Datasets\n"
 "  msearch update                pull latest + rebuild\n"
@@ -242,6 +251,8 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
 #endif
+    int assume_yes = 0;
+    for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--yes") == 0) assume_yes = 1;
 
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) {
         fprintf(stderr, "msearch: fatal: curl_global_init failed\n");
@@ -371,11 +382,10 @@ int main(int argc, char **argv) {
     /* M1 §41: provider created once per session. */
     search_provider_t *provider = search_provider_create(NULL, db);
     if (!provider) {
-        fprintf(stderr, "msearch: fatal: unknown provider "
-                        "(MSEARCH_PROVIDER must be web, ddg, native, local, stub, brave, or searxng)\n");
+        ms_error_t e = { MS_ERR_PROVIDER, "provider", "unknown provider (MSEARCH_PROVIDER)", "set MSEARCH_PROVIDER=stub for offline", 1 };
         db_close(db);
         curl_global_cleanup();
-        return 1;
+        return fail(&e, assume_yes);
     }
     LOGI("provider = %s\n", provider->name);
 

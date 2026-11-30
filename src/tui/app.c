@@ -135,6 +135,7 @@ static void run_query(ms_db_t *db, search_provider_t *provider, const char *text
     g_queries++;
     g_sources = (int)s->len;
     if (s->buf && s->buf[0]) cache_put(pname, text, s->buf);
+    else sb_add(s, is_offline() ? "No local results. Seed: /msearch add <url>" : "No results. Try /msearch add <url> or check network.");
 }
 
 static void run_capture(int which, sqlite3 *h, sbuf_t *s) {
