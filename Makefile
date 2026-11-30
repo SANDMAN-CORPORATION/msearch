@@ -16,6 +16,7 @@ SRC := src/main.c src/agent.c src/protocol.c src/query.c src/rank.c \
        src/relation/fingerprints.c src/model/provider.c src/server/http.c \
        src/export/formats.c src/query/overview.c src/render/chart.c src/tui/app.c \
        src/core/update.c src/core/net.c src/core/ollama.c \
+       src/core/semantics.c src/core/crawl.c src/core/queue.c src/core/report.c \
        third_party/jsmn/jsmn.c
 OBJ := $(SRC:.c=.o)
 

@@ -18,6 +18,9 @@
 #include "url.h"
 #include "tui.h"
 #include "update.h"
+#include "crawl.h"
+#include "queue.h"
+#include "report.h"
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
@@ -214,7 +217,9 @@ static void usage(void) {
 "  msearch \"question\"            one-shot: web search + rank\n"
 "  msearch --json \"question\"     one-shot NDJSON (scripts)\n"
 "  msearch add <url>             fetch a page into the corpus\n"
+"  msearch crawl <url>           crawl a site (same-host) into Local Datasets\n"
 "  msearch update                pull latest + rebuild\n"
+"  msearch report                write a session report\n"
 "  msearch serve [port]          local HTTP API (default 8765)\n"
 "  msearch stats                 corpus overview (charts)\n"
 "  msearch query \"<terms>\"        deterministic full-text search\n"
@@ -378,6 +383,31 @@ int main(int argc, char **argv) {
                 "msearch: MSEARCH_BRAVE_API_KEY not set; "
                 "requests will fail with provider_unavailable. "
                 "Set MSEARCH_PROVIDER=stub for offline mode.\n");
+    }
+
+    /* msearch crawl <url> [--depth N] [--max M] — bounded same-host crawl. */
+    if (argc >= 2 && strcmp(argv[1], "crawl") == 0) {
+        const char *url = argc >= 3 ? argv[2] : "";
+        int depth = 2, maxp = 50;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i],"--depth")==0 && i+1<argc) depth = atoi(argv[++i]);
+            else if (strcmp(argv[i],"--max")==0 && i+1<argc) maxp = atoi(argv[++i]);
+        }
+        if (!url[0]) { printf("usage: msearch crawl <url> [--depth N] [--max M]\n"); curl_global_cleanup(); return 1; }
+        queue_add(url);
+        int added=0,skipped=0,total=0;
+        crawl_site(url, depth, maxp, "default", (crawl_progress_fn)0, 0, (volatile int*)&g_cancel);
+        printf("crawl done (depth %d, max %d)\n", depth, maxp);
+        provider->close(provider); db_close(db); curl_global_cleanup();
+        return 0;
+    }
+
+    /* msearch report — write a session report. */
+    if (argc >= 2 && strcmp(argv[1], "report") == 0) {
+        int rc = report_write("session", 0, 0, "default", "");
+        printf(rc==0 ? "report written to .devx/reports/session.md\n" : "report failed\n");
+        provider->close(provider); db_close(db); curl_global_cleanup();
+        return rc;
     }
 
     /* msearch update — pull + rebuild. */

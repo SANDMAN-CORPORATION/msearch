@@ -55,7 +55,7 @@ static void sb_addf(sbuf_t *s, const char *fmt, ...) {
     char l[1200]; va_list ap; va_start(ap,fmt); vsnprintf(l,sizeof l,fmt,ap); va_end(ap); sb_add(s,l);
 }
 
-static const char *MENU[] = {"Search","Add URL","Stats","Graph","Export","Update","AI (Ollama)","Online/Offline","Quit"};
+static const char *MENU[] = {"Search","Add URL","Crawl","Stats","Graph","Export","Update","AI (Ollama)","Online/Offline","Quit"};
 #define NMENU (int)(sizeof MENU/sizeof MENU[0])
 
 static int g_offline = -1; /* -1 auto, 0 online, 1 offline */
@@ -156,7 +156,8 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
                 if (ilen>0) {
                     if (sel==0) run_query(db,provider,input,&results);
                     else if (sel==1) { char msg[1200]; char *av[]={"msearch","add",input,NULL}; msearch_run(av,msg,sizeof msg); sb_add(&results,msg); }
-                    else if (sel==6) { char msg[1200]; int rc=ollama_pull(input,msg,sizeof msg); sb_addf(&results, rc==0?"pulled %s":"pull failed: %s", input, msg); }
+                    else if (sel==2) { char msg[1200]; queue_add(input); crawl_site(input, 2, 50, "default", 0, 0, g_cancel); snprintf(msg,sizeof msg,"crawled %s", input); sb_add(&results,msg); }
+                    else if (sel==7) { char msg[1200]; int rc=ollama_pull(input,msg,sizeof msg); sb_addf(&results, rc==0?"pulled %s":"pull failed: %s", input, msg); }
                 }
                 ilen=0; input[0]=0; input_mode=0; draw(&results,sel,0,input); continue;
             }
@@ -172,13 +173,13 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
             continue;
         }
         if (ch=='\n'||ch=='\r') {
-            if (sel==0||sel==1) { input_mode=1; ilen=0; input[0]=0; draw(&results,sel,1,input); }
-            else if (sel==2) { run_capture(0,h,&results); draw(&results,sel,0,input); }
-            else if (sel==3) { run_capture(1,h,&results); draw(&results,sel,0,input); }
-            else if (sel==4) { int rc=export_md(h,"report.md"); sb_addf(&results, rc==0?"exported report.md":"export failed"); draw(&results,sel,0,input); }
-            else if (sel==5) { char out[1024]; const char *src=getenv("MSEARCH_SRC"); char home[1024]; if(!src||!src[0]){ const char *h=getenv("HOME"); snprintf(home,sizeof home,"%s/msearch",h?h:"."); src=home; } msearch_update(src,out,sizeof out); sb_add(&results,out); draw(&results,sel,0,input); }
-            else if (sel==6) { char out[1024]; if(ollama_available()){ input_mode=1; ilen=0; input[0]=0; sb_add(&results,"Ollama detected. Type a model to pull (e.g. llama3.2):"); draw(&results,sel,1,input);} else { snprintf(out,sizeof out,"Ollama not found. Install: pkg install ollama"); sb_add(&results,out); draw(&results,sel,0,input);} }
-            else if (sel==7) { g_offline = (g_offline==1)?0:1; char l[128]; snprintf(l,sizeof l,"Mode: %s", g_offline?"OFFLINE (local index)":"ONLINE (auto-detect)"); sb_add(&results,l); draw(&results,sel,0,input); }
+            if (sel==0||sel==1||sel==2) { input_mode=1; ilen=0; input[0]=0; draw(&results,sel,1,input); }
+            else if (sel==3) { run_capture(0,h,&results); draw(&results,sel,0,input); }
+            else if (sel==4) { run_capture(1,h,&results); draw(&results,sel,0,input); }
+            else if (sel==5) { int rc=export_md(h,"report.md"); sb_addf(&results, rc==0?"exported report.md":"export failed"); draw(&results,sel,0,input); }
+            else if (sel==6) { char out[1024]; const char *src=getenv("MSEARCH_SRC"); char home[1024]; if(!src||!src[0]){ const char *h=getenv("HOME"); snprintf(home,sizeof home,"%s/msearch",h?h:"."); src=home; } msearch_update(src,out,sizeof out); sb_add(&results,out); draw(&results,sel,0,input); }
+            else if (sel==7) { char out[1024]; if(ollama_available()){ input_mode=1; ilen=0; input[0]=0; sb_add(&results,"Ollama detected. Type a model to pull (e.g. llama3.2):"); draw(&results,sel,1,input);} else { snprintf(out,sizeof out,"Ollama not found. Install: pkg install ollama"); sb_add(&results,out); draw(&results,sel,0,input);} }
+            else if (sel==8) { g_offline = (g_offline==1)?0:1; char l[128]; snprintf(l,sizeof l,"Mode: %s", g_offline?"OFFLINE (Local Datasets)":"ONLINE (Digital World, auto-detect)"); sb_add(&results,l); draw(&results,sel,0,input); }
             else break;
             continue;
         }
