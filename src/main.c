@@ -229,6 +229,7 @@ static void usage(void) {
 "  msearch doctor                environment check\n"
 "  msearch help | version\n\n"
 "Providers: MSEARCH_PROVIDER=web|ddg|native|stub|brave|searxng (default: web)\n"
+"Modes:     Digital World (online) / Local Datasets (offline) — auto-detected\n"
 "Corpus:    ~/.msearch/memory.db (override: MSEARCH_MEMORY)\n"
 "Docs:      docs/USER_GUIDE.md\n");
 }
@@ -395,8 +396,7 @@ int main(int argc, char **argv) {
         }
         if (!url[0]) { printf("usage: msearch crawl <url> [--depth N] [--max M]\n"); curl_global_cleanup(); return 1; }
         queue_add(url);
-        int added=0,skipped=0,total=0;
-        crawl_site(url, depth, maxp, "default", (crawl_progress_fn)0, 0, (volatile int*)&g_cancel);
+        crawl_site(url, depth, maxp, "default", 0, 0, (volatile int*)&g_cancel);
         printf("crawl done (depth %d, max %d)\n", depth, maxp);
         provider->close(provider); db_close(db); curl_global_cleanup();
         return 0;

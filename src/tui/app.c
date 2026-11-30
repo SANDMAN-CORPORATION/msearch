@@ -7,6 +7,8 @@
 #include "update.h"
 #include "net.h"
 #include "ollama.h"
+#include "semantics.h"
+#include "report.h"
 #include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
@@ -60,6 +62,7 @@ static const char *MENU[] = {"Search","Add URL","Crawl","Stats","Graph","Export"
 
 static int g_offline = -1; /* -1 auto, 0 online, 1 offline */
 static volatile int *g_cancel = 0;
+static int g_queries = 0, g_sources = 0;
 static int is_offline(void) { return g_offline==1 || (g_offline==-1 && !net_online()); }
 
 static void draw(sbuf_t *s, int sel, int input_mode, const char *input) {
@@ -98,8 +101,14 @@ static void run_query(ms_db_t *db, search_provider_t *provider, const char *text
     agent_t *a = agent_create(db, use);
     if (!a) { if (np) np->close(np); return; }
     agent_set_cancel_flag(a, g_cancel);
+    /* Semantic expansion: append dataset co-occurring terms to the query. */
+    char expanded[4096]; snprintf(expanded, sizeof expanded, "%s", text);
+    char sem[1024]; if (sem_expand(db_handle(db), text, "default", sem, sizeof sem) > 0 && sem[0]) {
+        size_t el = strlen(expanded);
+        if (el + 1 + strlen(sem) < sizeof expanded) { expanded[el++]=' '; memcpy(expanded+el, sem, strlen(sem)+1); }
+    }
     char esc[4096]; size_t j=0;
-    for (const char *p=text; *p && j+6<sizeof esc; p++){ if(*p=='"'||*p=='\\')esc[j++]='\\'; esc[j++]=*p; } esc[j]=0;
+    for (const char *p=expanded; *p && j+6<sizeof esc; p++){ if(*p=='"'||*p=='\\')esc[j++]='\\'; esc[j++]=*p; } esc[j]=0;
     /* Online → investigate (fetch+extract); offline → rank over local index. */
     const char *mode = is_offline() ? "rank" : "investigate";
     char req[6144]; snprintf(req,sizeof req,"{\"protocol\":\"msearch/0.1\",\"type\":\"request\",\"request_id\":\"t1\",\"mode\":\"%s\",\"input\":{\"text\":\"%s\"},\"search\":{\"use_memory\":true},\"budget\":{\"queries\":4,\"results_per_query\":10,\"seconds\":30,\"bytes\":4000000},\"model\":{\"enabled\":false}}",mode,esc);
@@ -116,6 +125,8 @@ static void run_query(ms_db_t *db, search_provider_t *provider, const char *text
     protocol_free_request(&pr);
     agent_destroy(a);
     if (np) np->close(np);
+    g_queries++;
+    g_sources = (int)s->len;
 }
 
 static void run_capture(int which, sqlite3 *h, sbuf_t *s) {
@@ -184,6 +195,7 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
             continue;
         }
     }
+    report_write("session", g_queries, g_sources, g_offline?"local-datasets":"digital-world", "");
     free(results.buf);
     restore();
     return 0;
