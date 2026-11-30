@@ -21,6 +21,8 @@
 #include "crawl.h"
 #include "queue.h"
 #include "report.h"
+#include "worker.h"
+#include "cache.h"
 
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
@@ -386,18 +388,42 @@ int main(int argc, char **argv) {
                 "Set MSEARCH_PROVIDER=stub for offline mode.\n");
     }
 
-    /* msearch crawl <url> [--depth N] [--max M] — bounded same-host crawl. */
+    /* msearch crawl <url> — enqueue + background worker (same-host, depth 2, max 50). */
     if (argc >= 2 && strcmp(argv[1], "crawl") == 0) {
         const char *url = argc >= 3 ? argv[2] : "";
-        int depth = 2, maxp = 50;
-        for (int i = 3; i < argc; i++) {
-            if (strcmp(argv[i],"--depth")==0 && i+1<argc) depth = atoi(argv[++i]);
-            else if (strcmp(argv[i],"--max")==0 && i+1<argc) maxp = atoi(argv[++i]);
-        }
-        if (!url[0]) { printf("usage: msearch crawl <url> [--depth N] [--max M]\n"); curl_global_cleanup(); return 1; }
+        if (!url[0]) { printf("usage: msearch crawl <url>\n"); curl_global_cleanup(); return 1; }
         queue_add(url);
-        crawl_site(url, depth, maxp, "default", 0, 0, (volatile int*)&g_cancel);
-        printf("crawl done (depth %d, max %d)\n", depth, maxp);
+#ifndef _WIN32
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            FILE *lf = fopen(".devx/crawl.lock", "w");
+            if (lf) { fprintf(lf, "%d", (int)getpid()); fclose(lf); }
+            worker_loop();
+            remove(".devx/crawl.lock");
+            _exit(0);
+        }
+        printf("queued %s (worker pid %d)\n", url, (int)pid);
+#else
+        worker_loop();
+        printf("crawled %s\n", url);
+#endif
+        provider->close(provider); db_close(db); curl_global_cleanup();
+        return 0;
+    }
+
+    /* msearch worker — drain the crawl queue in the foreground. */
+    if (argc >= 2 && strcmp(argv[1], "worker") == 0) {
+        int n = worker_loop();
+        printf("worker processed %d item(s); remaining %d\n", n, queue_count());
+        provider->close(provider); db_close(db); curl_global_cleanup();
+        return 0;
+    }
+
+    /* msearch cache status|clear. */
+    if (argc >= 2 && strcmp(argv[1], "cache") == 0) {
+        if (argc >= 3 && strcmp(argv[2], "clear") == 0) { cache_clear(); printf("cache cleared\n"); }
+        else printf("cache: stored in corpus (24h TTL). /cache clear to empty.\n");
         provider->close(provider); db_close(db); curl_global_cleanup();
         return 0;
     }

@@ -9,6 +9,7 @@
 #include "ollama.h"
 #include "semantics.h"
 #include "report.h"
+#include "cache.h"
 #include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
@@ -95,6 +96,12 @@ static int tui_emit(void *ctx, const agent_event_t *ev) {
 }
 
 static void run_query(ms_db_t *db, search_provider_t *provider, const char *text, sbuf_t *s) {
+    /* Cache: return stored results (24h TTL) when present. */
+    const char *pname = is_offline() ? "native" : "web";
+    char cached[4096];
+    if (cache_get(db_handle(db), pname, text, cached, sizeof cached) && cached[0]) {
+        sb_add(s, cached); return;
+    }
     /* Offline → native FTS provider; online → the configured (web) provider. */
     search_provider_t *use = provider, *np = NULL;
     if (is_offline()) { np = search_provider_create("native", db); if (np) use = np; }
@@ -127,6 +134,7 @@ static void run_query(ms_db_t *db, search_provider_t *provider, const char *text
     if (np) np->close(np);
     g_queries++;
     g_sources = (int)s->len;
+    if (s->buf && s->buf[0]) cache_put(pname, text, s->buf);
 }
 
 static void run_capture(int which, sqlite3 *h, sbuf_t *s) {

@@ -116,7 +116,13 @@ static const char *MEMORY_SCHEMA =
 " scenario_id INTEGER NOT NULL,"
 " PRIMARY KEY (source_id, scenario_id),"
 " FOREIGN KEY (source_id) REFERENCES source(id),"
-" FOREIGN KEY (scenario_id) REFERENCES scenario(id));";
+" FOREIGN KEY (scenario_id) REFERENCES scenario(id));"
+"CREATE TABLE cache ("
+" provider TEXT NOT NULL,"
+" query TEXT NOT NULL,"
+" results_json TEXT NOT NULL,"
+" ts INTEGER NOT NULL,"
+" PRIMARY KEY (provider, query));";
 
 int db_memory_init(const char *path) {
     sqlite3 *h = NULL;
@@ -133,7 +139,7 @@ int db_memory_init(const char *path) {
     if (!has_meta) {
         if (exec(h, "BEGIN;") != 0) { sqlite3_close(h); return -1; }
         if (exec(h, MEMORY_SCHEMA) != 0 ||
-            exec(h, "INSERT INTO meta(key,value) VALUES('schema_version','3');") != 0 ||
+            exec(h, "INSERT INTO meta(key,value) VALUES('schema_version','4');") != 0 ||
             exec(h, "COMMIT;") != 0) {
             exec(h, "ROLLBACK;");
             sqlite3_close(h);
