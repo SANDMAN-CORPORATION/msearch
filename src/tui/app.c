@@ -5,6 +5,8 @@
 #include "query.h"
 #include "export.h"
 #include "update.h"
+#include "net.h"
+#include "ollama.h"
 #include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
@@ -53,8 +55,12 @@ static void sb_addf(sbuf_t *s, const char *fmt, ...) {
     char l[1200]; va_list ap; va_start(ap,fmt); vsnprintf(l,sizeof l,fmt,ap); va_end(ap); sb_add(s,l);
 }
 
-static const char *MENU[] = {"Search","Add URL","Stats","Graph","Export","Update","Quit"};
+static const char *MENU[] = {"Search","Add URL","Stats","Graph","Export","Update","AI (Ollama)","Online/Offline","Quit"};
 #define NMENU (int)(sizeof MENU/sizeof MENU[0])
+
+static int g_offline = -1; /* -1 auto, 0 online, 1 offline */
+static volatile int *g_cancel = 0;
+static int is_offline(void) { return g_offline==1 || (g_offline==-1 && !net_online()); }
 
 static void draw(sbuf_t *s, int sel, int input_mode, const char *input) {
     fputs("\033[H\033[2J", stdout);
@@ -85,10 +91,18 @@ static int tui_emit(void *ctx, const agent_event_t *ev) {
     return 0;
 }
 
-static void run_query(agent_t *a, const char *text, sbuf_t *s) {
+static void run_query(ms_db_t *db, search_provider_t *provider, const char *text, sbuf_t *s) {
+    /* Offline → native FTS provider; online → the configured (web) provider. */
+    search_provider_t *use = provider, *np = NULL;
+    if (is_offline()) { np = search_provider_create("native", db); if (np) use = np; }
+    agent_t *a = agent_create(db, use);
+    if (!a) { if (np) np->close(np); return; }
+    agent_set_cancel_flag(a, g_cancel);
     char esc[4096]; size_t j=0;
     for (const char *p=text; *p && j+6<sizeof esc; p++){ if(*p=='"'||*p=='\\')esc[j++]='\\'; esc[j++]=*p; } esc[j]=0;
-    char req[6144]; snprintf(req,sizeof req,"{\"protocol\":\"msearch/0.1\",\"type\":\"request\",\"request_id\":\"t1\",\"mode\":\"rank\",\"input\":{\"text\":\"%s\"},\"search\":{\"use_memory\":true},\"budget\":{\"queries\":4,\"results_per_query\":10,\"seconds\":30,\"bytes\":4000000},\"model\":{\"enabled\":false}}",esc);
+    /* Online → investigate (fetch+extract); offline → rank over local index. */
+    const char *mode = is_offline() ? "rank" : "investigate";
+    char req[6144]; snprintf(req,sizeof req,"{\"protocol\":\"msearch/0.1\",\"type\":\"request\",\"request_id\":\"t1\",\"mode\":\"%s\",\"input\":{\"text\":\"%s\"},\"search\":{\"use_memory\":true},\"budget\":{\"queries\":4,\"results_per_query\":10,\"seconds\":30,\"bytes\":4000000},\"model\":{\"enabled\":false}}",mode,esc);
     protocol_request_t pr; memset(&pr,0,sizeof pr);
     if (protocol_decode_request(req,strlen(req),&pr)!=0) return;
     int m=protocol_mode_from_str(pr.mode);
@@ -100,6 +114,8 @@ static void run_query(agent_t *a, const char *text, sbuf_t *s) {
     ar.model_enabled=pr.model_enabled;
     agent_run(a,&ar,tui_emit,s);
     protocol_free_request(&pr);
+    agent_destroy(a);
+    if (np) np->close(np);
 }
 
 static void run_capture(int which, sqlite3 *h, sbuf_t *s) {
@@ -119,10 +135,9 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
     tcsetattr(0,TCSAFLUSH,&raw); g_raw=1; signal(SIGINT,on_sig);
     fputs("\033[?1049h\033[?25l", stdout);
 
-    agent_t *a = agent_create(db, provider);
-    if (!a) { restore(); return -1; }
-    agent_set_cancel_flag(a, cancel);
+    g_cancel = cancel;
     sqlite3 *h = db_handle(db);
+    (void)provider;
 
     sbuf_t results = {0};
     int sel = 0, input_mode = 0;
@@ -139,8 +154,9 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
             if (ch=='\n'||ch=='\r') {
                 input[ilen]=0;
                 if (ilen>0) {
-                    if (sel==0) run_query(a,input,&results);
+                    if (sel==0) run_query(db,provider,input,&results);
                     else if (sel==1) { char msg[1200]; char *av[]={"msearch","add",input,NULL}; msearch_run(av,msg,sizeof msg); sb_add(&results,msg); }
+                    else if (sel==6) { char msg[1200]; int rc=ollama_pull(input,msg,sizeof msg); sb_addf(&results, rc==0?"pulled %s":"pull failed: %s", input, msg); }
                 }
                 ilen=0; input[0]=0; input_mode=0; draw(&results,sel,0,input); continue;
             }
@@ -161,11 +177,12 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
             else if (sel==3) { run_capture(1,h,&results); draw(&results,sel,0,input); }
             else if (sel==4) { int rc=export_md(h,"report.md"); sb_addf(&results, rc==0?"exported report.md":"export failed"); draw(&results,sel,0,input); }
             else if (sel==5) { char out[1024]; const char *src=getenv("MSEARCH_SRC"); char home[1024]; if(!src||!src[0]){ const char *h=getenv("HOME"); snprintf(home,sizeof home,"%s/msearch",h?h:"."); src=home; } msearch_update(src,out,sizeof out); sb_add(&results,out); draw(&results,sel,0,input); }
+            else if (sel==6) { char out[1024]; if(ollama_available()){ input_mode=1; ilen=0; input[0]=0; sb_add(&results,"Ollama detected. Type a model to pull (e.g. llama3.2):"); draw(&results,sel,1,input);} else { snprintf(out,sizeof out,"Ollama not found. Install: pkg install ollama"); sb_add(&results,out); draw(&results,sel,0,input);} }
+            else if (sel==7) { g_offline = (g_offline==1)?0:1; char l[128]; snprintf(l,sizeof l,"Mode: %s", g_offline?"OFFLINE (local index)":"ONLINE (auto-detect)"); sb_add(&results,l); draw(&results,sel,0,input); }
             else break;
             continue;
         }
     }
-    agent_destroy(a);
     free(results.buf);
     restore();
     return 0;

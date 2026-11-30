@@ -26,6 +26,17 @@ msearch --json "..."          # NDJSON for scripts
 msearch update                # pull latest + rebuild
 ```
 
+## Online / Offline
+msearch auto-detects connectivity and branches:
+- **Online**: live web search + fetch top pages into the local corpus.
+- **Offline**: native full-text search over the local corpus only.
+Use the menu **Online/Offline** item to force a mode.
+
+## Optional AI (Ollama)
+If `ollama` is installed, the menu **AI (Ollama)** item lets you pull/use a local
+model (optional, subordinate). If not installed, it shows `pkg install ollama`.
+The deterministic search works without any AI.
+
 You will see the planned queries, the ranked sources with score breakdowns, and a
 terminal status (`ranked`). With an empty corpus, native retrieval returns zero results
 and suggests seeding it.
