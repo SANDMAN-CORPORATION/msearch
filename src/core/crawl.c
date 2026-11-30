@@ -35,6 +35,7 @@ static void host_of(const char *url, char *host, size_t hsz, char *path_key, siz
 int crawl_site(const char *seed, int max_depth, int max_pages, const char *dataset,
                crawl_progress_fn on_progress, void *ctx, volatile int *cancel) {
     if (!seed || !seed[0]) return 1;
+    (void)dataset; (void)ctx;
     ms_db_t *db = NULL;
     if (db_corpus_open_rw(getenv("MSEARCH_MEMORY") ? getenv("MSEARCH_MEMORY") : "memory.db", &db) != 0) return 1;
     sqlite3 *h = db_handle(db);
@@ -100,7 +101,7 @@ int crawl_site(const char *seed, int max_depth, int max_pages, const char *datas
         extract_result_free(&er);
         fetch_result_free(&fr);
         usleep(1000000); /* ~1 req/sec */
-        if (on_progress) on_progress(added, skipped, total);
+        if (on_progress) on_progress(added, skipped, total, ctx);
     }
     free(q.v);
     db_close(db);
