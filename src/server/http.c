@@ -3,8 +3,11 @@
 #include "search_provider.h"
 #include "agent.h"
 #include "crawl.h"
+#include "relevance.h"
+#include "intensity.h"
 #include "ms_compat.h"
 #include "ms_log.h"
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -125,6 +128,73 @@ static void handle_crawl_status(int fd, const char *mem_path) {
     db_close(db);
 }
 
+static long count(sqlite3 *h, const char *sql) {
+    sqlite3_stmt *st = NULL;
+    long c = 0;
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) c = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
+    return c;
+}
+
+static void handle_scrape_post(int fd, const char *mem_path, const char *body) {
+    char query[1024] = {0};
+    jstr(body, "query", query, sizeof query);
+    if (!query[0]) {
+        write(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n"
+                  "{\"ok\":false,\"error\":\"missing query\"}", 80);
+        return;
+    }
+    long intensity = jnum(body, "intensity", 2);
+    if (intensity < 0) intensity = 0;
+    if (intensity > 4) intensity = 4;
+    intensity_preset_t ip = intensity_preset((int)intensity);
+    ms_db_t *db = NULL;
+    if (db_corpus_open_rw(mem_path, &db) != 0) {
+        write(fd, "HTTP/1.1 500 Internal Server Error\r\n\r\n", 38);
+        return;
+    }
+    int n = relevance_gate(db, query, ip.threshold, ip.sources * 4, NULL);
+    db_close(db);
+#ifndef _WIN32
+    if (n > 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            char envbuf[1200];
+            snprintf(envbuf, sizeof envbuf, "MSEARCH_MEMORY=%s", mem_path);
+            putenv(envbuf);
+            crawl_drain(NULL, NULL, NULL, NULL);
+            _exit(0);
+        }
+    }
+#endif
+    char resp[512];
+    int rl = snprintf(resp, sizeof resp,
+        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\n\r\n"
+        "{\"ok\":true,\"promoted\":%d,\"query\":\"%s\"}", n, query);
+    write(fd, resp, rl);
+}
+
+static void handle_registry_status(int fd, const char *mem_path) {
+    ms_db_t *db = NULL;
+    if (db_corpus_open_rw(mem_path, &db) != 0) {
+        write(fd, "HTTP/1.1 500 Internal Server Error\r\n\r\n", 38);
+        return;
+    }
+    sqlite3 *h = db_handle(db);
+    long total = count(h, "SELECT COUNT(*) FROM source_registry");
+    long scraped = count(h, "SELECT COUNT(*) FROM source_registry WHERE scraped=1");
+    long pending = total - scraped;
+    char resp[512];
+    int rl = snprintf(resp, sizeof resp,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+        "{\"total\":%ld,\"scraped\":%ld,\"pending\":%ld}", total, scraped, pending);
+    write(fd, resp, rl);
+    db_close(db);
+}
+
 /* Handle one request; returns after responding. */
 static void handle(int fd, ms_db_t *db, search_provider_t *provider,
                    const char *mem_path) {
@@ -150,6 +220,16 @@ static void handle(int fd, ms_db_t *db, search_provider_t *provider,
     }
     if (strcmp(path, "/crawl/status") == 0) {
         handle_crawl_status(fd, mem_path);
+        return;
+    }
+    if (strcmp(path, "/scrape") == 0 && is_post) {
+        char *body = strstr(req, "\r\n\r\n");
+        body = body ? body + 4 : (char *)"";
+        handle_scrape_post(fd, mem_path, body);
+        return;
+    }
+    if (strcmp(path, "/registry/status") == 0) {
+        handle_registry_status(fd, mem_path);
         return;
     }
 

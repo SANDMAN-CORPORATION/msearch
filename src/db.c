@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <time.h>
 
 int db_migrate(sqlite3 *h);
@@ -59,6 +60,7 @@ static const char *MEMORY_SCHEMA =
 "CREATE TABLE source ("
 " id INTEGER PRIMARY KEY,"
 " domain_id INTEGER NOT NULL,"
+" path_key TEXT,"
 " primary_url TEXT,"
 " title TEXT,"
 " origin TEXT NOT NULL DEFAULT 'unknown'"
@@ -547,7 +549,17 @@ int db_migrate(sqlite3 *h) {
         exec(h,
         "CREATE TABLE IF NOT EXISTS edge("
         " id INTEGER PRIMARY KEY, src_url TEXT NOT NULL, dst_url TEXT NOT NULL,"
-        " first_seen INTEGER NOT NULL, UNIQUE(src_url,dst_url));") != 0) {
+        " first_seen INTEGER NOT NULL, UNIQUE(src_url,dst_url));") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS source_registry("
+        " id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, host TEXT NOT NULL,"
+        " title TEXT, description TEXT, keywords TEXT, anchor_text TEXT,"
+        " discovered_via TEXT NOT NULL DEFAULT 'discovery',"
+        " depth INTEGER NOT NULL DEFAULT 0, relevance_score REAL NOT NULL DEFAULT 0.0,"
+        " scraped INTEGER NOT NULL DEFAULT 0, scrape_status TEXT,"
+        " first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);") != 0 ||
+        exec(h, "CREATE INDEX IF NOT EXISTS idx_registry_host ON source_registry(host);") != 0 ||
+        exec(h, "CREATE INDEX IF NOT EXISTS idx_registry_rel ON source_registry(relevance_score DESC);") != 0) {
         exec(h, "ROLLBACK;");
         return -1;
     }
@@ -557,7 +569,9 @@ int db_migrate(sqlite3 *h) {
         exec(h, "ALTER TABLE page ADD COLUMN parse_status INTEGER NOT NULL DEFAULT 0;");
     if (!col_exists(h, "page", "parse_note"))
         exec(h, "ALTER TABLE page ADD COLUMN parse_note TEXT;");
-    exec(h, "UPDATE meta SET value='5' WHERE key='schema_version';");
+    if (!col_exists(h, "source", "path_key"))
+        exec(h, "ALTER TABLE source ADD COLUMN path_key TEXT;");
+    exec(h, "UPDATE meta SET value='6' WHERE key='schema_version';");
     if (exec(h, "COMMIT;") != 0) { exec(h, "ROLLBACK;"); return -1; }
     return 0;
 }
@@ -790,4 +804,164 @@ int crawl_run_finish(ms_db_t *db, long long id, int pages, int added,
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 0 : -1;
+}
+
+/* ---- source registry (v6) ---- */
+
+static int ci_contains(const char *hay, const char *needle) {
+    if (!hay || !*needle) return 0;
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (hay[i] && needle[i] &&
+               tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) i++;
+        if (!needle[i]) return 1;
+    }
+    return 0;
+}
+
+static double cheap_score(const char *query, const char *text) {
+    if (!query || !*query || !text) return 0.0;
+    int total = 0, hit = 0;
+    const char *p = query;
+    while (*p) {
+        while (*p && !isalnum((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && isalnum((unsigned char)*p)) p++;
+        size_t l = (size_t)(p - s);
+        if (l < 2) continue;
+        char tok[64];
+        if (l >= sizeof tok) l = sizeof tok - 1;
+        memcpy(tok, s, l);
+        tok[l] = 0;
+        total++;
+        if (ci_contains(text, tok)) hit++;
+    }
+    return total ? (double)hit / (double)total : 0.0;
+}
+
+static void registry_row(sqlite3_stmt *st, source_registry_t *o, const char *query) {
+    memset(o, 0, sizeof *o);
+    const char *u = (const char *)sqlite3_column_text(st, 0);
+    const char *h = (const char *)sqlite3_column_text(st, 1);
+    const char *t = (const char *)sqlite3_column_text(st, 2);
+    const char *d = (const char *)sqlite3_column_text(st, 3);
+    const char *k = (const char *)sqlite3_column_text(st, 4);
+    const char *a = (const char *)sqlite3_column_text(st, 5);
+    snprintf(o->url, sizeof o->url, "%s", u ? u : "");
+    snprintf(o->host, sizeof o->host, "%s", h ? h : "");
+    snprintf(o->title, sizeof o->title, "%s", t ? t : "");
+    char snip[1024];
+    snprintf(snip, sizeof snip, "%s %s %s", d ? d : "", k ? k : "", a ? a : "");
+    snprintf(o->snippet, sizeof o->snippet, "%s", snip);
+    o->relevance = cheap_score(query, snip);
+    o->scraped = sqlite3_column_int(st, 6);
+    const char *ss = (const char *)sqlite3_column_text(st, 7);
+    snprintf(o->scrape_status, sizeof o->scrape_status, "%s", ss ? ss : "");
+}
+
+int registry_upsert(ms_db_t *db, const char *url, const char *host,
+                    const char *title, const char *description,
+                    const char *keywords, const char *anchor,
+                    const char *via, int depth) {
+    if (!db || !url) return -1;
+    sqlite3_stmt *st = NULL;
+    /* skip if already scraped (present in link) */
+    if (sqlite3_prepare_v2(db->h, "SELECT 1 FROM link WHERE canonical_url=?", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, url, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) { sqlite3_finalize(st); return 0; }
+        sqlite3_finalize(st);
+    }
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE source_registry SET title=COALESCE(?,title), description=COALESCE(?,description),"
+        " keywords=COALESCE(?,keywords), anchor_text=COALESCE(?,anchor_text), last_seen=? WHERE url=?",
+        -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, title, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, description, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, keywords, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 4, anchor, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 5, now);
+        sqlite3_bind_text(st, 6, url, -1, SQLITE_STATIC);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (sqlite3_changes(db->h) > 0) return 1;
+    }
+    if (sqlite3_prepare_v2(db->h,
+        "INSERT INTO source_registry(url,host,title,description,keywords,anchor_text,"
+        " discovered_via,depth,relevance_score,scraped,scrape_status,first_seen,last_seen)"
+        " VALUES(?,?,?,?,?,?,?,?,0,0,'',?,?)", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, url, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, host ? host : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, title ? title : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 4, description ? description : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 5, keywords ? keywords : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 6, anchor ? anchor : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 7, via ? via : "discovery", -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 8, depth);
+    sqlite3_bind_int64(st, 9, now);
+    sqlite3_bind_int64(st, 10, now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 1 : -1;
+}
+
+int registry_mark_scraped(ms_db_t *db, const char *url, const char *status) {
+    if (!db || !url) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE source_registry SET scraped=1, scrape_status=? WHERE url=?", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_text(st, 1, status ? status : "ok", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, url, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    if (sqlite3_changes(db->h) > 0) return 0;
+    /* row missing: insert a minimal scraped row */
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "INSERT OR IGNORE INTO source_registry(url,host,discovered_via,scraped,scrape_status,first_seen,last_seen)"
+        " VALUES(?,?,'crawl',1,?,?,?)", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, url, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, status ? status : "ok", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 4, now);
+    sqlite3_bind_int64(st, 5, now);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int registry_candidates(ms_db_t *db, const char *query, int limit,
+                        source_registry_t *out, int max) {
+    if (!db || !out || limit <= 0 || max <= 0) return 0;
+    if (limit > max) limit = max;
+    sqlite3_stmt *st = NULL;
+    const char *sql =
+        "SELECT url,host,title,description,keywords,anchor_text,scraped,scrape_status"
+        " FROM source_registry WHERE scraped=0"
+        " ORDER BY relevance_score DESC, last_seen DESC LIMIT ?";
+    if (sqlite3_prepare_v2(db->h, sql, -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_int(st, 1, limit);
+    int n = 0;
+    while (n < limit && sqlite3_step(st) == SQLITE_ROW) { registry_row(st, &out[n], query); n++; }
+    sqlite3_finalize(st);
+    return n;
+}
+
+int registry_top(ms_db_t *db, const char *query, int n,
+                 source_registry_t *out, int max) {
+    if (!db || !out || n <= 0 || max <= 0) return 0;
+    if (n > max) n = max;
+    sqlite3_stmt *st = NULL;
+    const char *sql =
+        "SELECT url,host,title,description,keywords,anchor_text,scraped,scrape_status"
+        " FROM source_registry ORDER BY relevance_score DESC, last_seen DESC LIMIT ?";
+    if (sqlite3_prepare_v2(db->h, sql, -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_int(st, 1, n);
+    int c = 0;
+    while (c < n && sqlite3_step(st) == SQLITE_ROW) { registry_row(st, &out[c], query); c++; }
+    sqlite3_finalize(st);
+    return c;
 }

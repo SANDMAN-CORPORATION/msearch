@@ -103,4 +103,30 @@ int  crawl_run_start(ms_db_t *db, const char *seed, long long *out_id);
 int  crawl_run_finish(ms_db_t *db, long long id, int pages, int added,
                       const char *status);
 
+/* ---- source registry (v6) ---- */
+typedef struct {
+    char url[1024];
+    char host[256];
+    char title[512];
+    char snippet[1024];     /* description + keywords + anchor, for scoring */
+    double relevance;       /* on-the-fly query relevance */
+    int  scraped;
+    char scrape_status[32];
+} source_registry_t;
+
+/* Upsert a discovered/scraped URL. Skips if url already in `link` (scraped).
+   Returns 1 if inserted/updated, 0 if skipped, -1 on error. */
+int  registry_upsert(ms_db_t *db, const char *url, const char *host,
+                     const char *title, const char *description,
+                     const char *keywords, const char *anchor,
+                     const char *via, int depth);
+/* Mark a registry URL as scraped (called after db_acquire_page success). */
+int  registry_mark_scraped(ms_db_t *db, const char *url, const char *status);
+/* Top `limit` unscraped candidates, cheap-scored by the discovery score. */
+int  registry_candidates(ms_db_t *db, const char *query, int limit,
+                         source_registry_t *out, int max);
+/* Top `n` registry rows by on-the-fly relevance (renderer; includes scraped). */
+int  registry_top(ms_db_t *db, const char *query, int n,
+                  source_registry_t *out, int max);
+
 #endif

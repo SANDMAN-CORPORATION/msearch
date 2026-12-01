@@ -32,7 +32,7 @@ SRC := src/main.c src/agent.c src/protocol.c src/query.c src/rank.c \
        src/core/update.c src/core/net.c src/core/ollama.c \
        src/core/semantics.c src/core/crawl.c src/core/report.c \
        src/core/worker.c src/core/cache.c src/core/errors.c src/core/autofix.c \
-       src/core/guide.c \
+       src/core/guide.c src/core/discover.c src/core/relevance.c src/core/intensity.c \
        third_party/jsmn/jsmn.c
 OBJ := $(SRC:.c=.o)
 
@@ -58,19 +58,29 @@ tests/test_chart:         tests/test_chart.c         src/render/chart.o
 tests/test_migrate:       tests/test_migrate.c       $(TESTOBJ)
 tests/test_frontier:      tests/test_frontier.c      $(TESTOBJ)
 tests/test_guide:         tests/test_guide.c         $(TESTOBJ)
+tests/test_registry:      tests/test_registry.c      $(TESTOBJ)
+tests/test_relevance:     tests/test_relevance.c     $(TESTOBJ)
+tests/test_intensity:     tests/test_intensity.c     $(TESTOBJ)
+tests/test_render_source: tests/test_render_source.c $(TESTOBJ)
 
 tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
-      tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide:
+      tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide \
+      tests/test_registry tests/test_relevance tests/test_intensity \
+      tests/test_render_source:
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
-      tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide
+      tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide \
+      tests/test_registry tests/test_relevance tests/test_intensity \
+      tests/test_render_source
 	@for t in tests/test_m0 tests/test_provider tests/test_url tests/test_db \
 	          tests/test_agent tests/test_native_filter tests/test_extract \
 	          tests/test_m34 tests/test_chart tests/test_migrate \
-	          tests/test_frontier tests/test_guide; do \
+	          tests/test_frontier tests/test_guide tests/test_registry \
+	          tests/test_relevance tests/test_intensity \
+	          tests/test_render_source; do \
 	  echo "== $$t"; ./$$t || exit 1; done
 
 test-live: msearch
@@ -84,7 +94,9 @@ clean:
       tests/test_m0 tests/test_provider tests/test_url \
       tests/test_db tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
 	      tests/test_migrate \
-	      tests/test_frontier tests/test_guide \
+	      tests/test_frontier tests/test_guide tests/test_registry \
+	      tests/test_relevance tests/test_intensity \
+	      tests/test_render_source \
 	      g0_capability.db tests/g0_capability.db \
 	      g0_scale_*.db g0_scale_*.db-journal
 

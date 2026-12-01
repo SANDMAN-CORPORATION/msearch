@@ -1,6 +1,7 @@
 #include "cli.h"
 #include "agent.h"
 #include "protocol.h"
+#include "intensity.h"
 #include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
@@ -49,6 +50,18 @@ static long json_num(const char *js, const char *key) {
     return strtol(p, NULL, 10);
 }
 
+static double json_dbl(const char *js, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(js, pat);
+    if (!p) return 0.0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0.0;
+    p++;
+    while (*p == ' ' || *p == ':') p++;
+    return strtod(p, NULL);
+}
+
 static void render_event(const agent_event_t *ev, const char *payload) {
     int c = use_color();
     const char *C = c ? "\033[36m" : "", *G = c ? "\033[32m" : "",
@@ -59,12 +72,19 @@ static void render_event(const agent_event_t *ev, const char *payload) {
         json_str(payload, "perspective", val, sizeof val);
         json_str(payload, "query", num, sizeof num);
         printf("%s🔍 %s%s: %s\n", C, val, R, num);
+    } else if (strcmp(t, "source_ranked") == 0) {
+        char host[256]; json_str(payload, "host", host, sizeof host);
+        double rel = json_dbl(payload, "relevance");
+        printf("%s  source: %s%s (relevance %.2f)\n", C, host, R, rel);
     } else if (strcmp(t, "result_ranked") == 0) {
         json_str(payload, "title", val, sizeof val);
         char url[1024]; json_str(payload, "url", url, sizeof url);
         double score = json_num(payload, "rank_score");
+        const char *h = strstr(url, "://");
+        char host[256] = "";
+        if (h) { h += 3; const char *slash = strchr(h, '/'); size_t hl = slash ? (size_t)(slash - h) : strlen(h); if (hl >= sizeof host) hl = sizeof host - 1; memcpy(host, h, hl); host[hl] = 0; }
         printf("  %s. %s%s%s\n", G, val[0] ? val : url, R, score ? "" : "");
-        printf("     %s%s%s\n", D, url, R);
+        printf("     %s%s%s%s%s\n", D, url, R, host[0] ? "  " : "", host);
     } else if (strcmp(t, "completed") == 0) {
         long n = json_num(payload, "results");
         long s = json_num(payload, "sources");
@@ -114,16 +134,19 @@ static int run_text(agent_t *a, const char *text, volatile int *cancel,
     char esc[4096];
     json_escape(text, esc, sizeof esc);
 
+    int ilevel = intensity_parse(getenv("MSEARCH_INTENSITY"));
+    intensity_preset_t ip = intensity_preset(ilevel);
+
     char reqjson[6144];
     snprintf(reqjson, sizeof reqjson,
         "{\"protocol\":\"msearch/0.1\",\"type\":\"request\","
         "\"request_id\":\"%s\",\"mode\":\"rank\","
         "\"input\":{\"text\":\"%s\"},"
         "\"search\":{\"use_memory\":true},"
-        "\"budget\":{\"queries\":4,\"results_per_query\":10,"
+        "\"budget\":{\"queries\":%d,\"results_per_query\":%d,"
         "\"seconds\":30,\"bytes\":4000000},"
         "\"model\":{\"enabled\":false}}",
-        rid, esc);
+        rid, esc, ip.max_queries, ip.max_results);
 
     protocol_request_t pr;
     memset(&pr, 0, sizeof pr);
@@ -144,6 +167,8 @@ static int run_text(agent_t *a, const char *text, volatile int *cancel,
     ar.max_results_per_query = pr.max_results_per_query;
     ar.max_seconds = pr.max_seconds;
     ar.max_bytes = pr.max_bytes;
+    ar.source_count = ip.sources;
+    ar.intensity = ilevel;
     ar.use_memory = pr.use_memory;
     ar.model_enabled = pr.model_enabled;
     ar.include_hosts = (const char * const *)pr.include_hosts;

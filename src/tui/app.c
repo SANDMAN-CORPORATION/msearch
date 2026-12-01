@@ -12,6 +12,7 @@
 #include "cache.h"
 #include "queue.h"
 #include "crawl.h"
+#include "intensity.h"
 #include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
@@ -95,6 +96,7 @@ static int tui_emit(void *ctx, const agent_event_t *ev) {
     sbuf_t *s = ctx; const char *t=ev->type, *pl=ev->payload_json;
     char v[512], u[1024], st[64];
     if (!strcmp(t,"query_planned")) { jstr(pl,"perspective",v,sizeof v); jstr(pl,"query",st,sizeof st); sb_addf(s,"🔍 %s: %s", v, st); }
+    else if (!strcmp(t,"source_ranked")) { jstr(pl,"host",v,sizeof v); long sc=jnum(pl,"relevance"); sb_addf(s,"  source: %s (relevance %ld)", v, sc); }
     else if (!strcmp(t,"result_ranked")) { jstr(pl,"title",v,sizeof v); jstr(pl,"url",u,sizeof u); long sc=jnum(pl,"rank_score"); sb_addf(s,"  %s  (score %ld)", v[0]?v:u, sc); sb_addf(s,"     %s", u); }
     else if (!strcmp(t,"completed")) { long n=jnum(pl,"results"),sr=jnum(pl,"sources"); jstr(pl,"status",st,sizeof st); sb_addf(s,"Done: %ld results from %ld sources (%s)", n, sr, st); }
     else if (!strcmp(t,"error")) { jstr(pl,"message",v,sizeof v); if(!v[0]) jstr(pl,"errors",v,sizeof v); sb_addf(s,"Error: %s", v[0]?v:"search failed"); }
@@ -126,7 +128,9 @@ static void run_query(ms_db_t *db, search_provider_t *provider, const char *text
     for (const char *p=expanded; *p && j+6<sizeof esc; p++){ if(*p=='"'||*p=='\\')esc[j++]='\\'; esc[j++]=*p; } esc[j]=0;
     /* Online → investigate (fetch+extract); offline → rank over local index. */
     const char *mode = is_offline() ? "rank" : "investigate";
-    char req[6144]; snprintf(req,sizeof req,"{\"protocol\":\"msearch/0.1\",\"type\":\"request\",\"request_id\":\"t1\",\"mode\":\"%s\",\"input\":{\"text\":\"%s\"},\"search\":{\"use_memory\":true},\"budget\":{\"queries\":4,\"results_per_query\":10,\"seconds\":30,\"bytes\":4000000},\"model\":{\"enabled\":false}}",mode,esc);
+    int ilevel = intensity_parse(getenv("MSEARCH_INTENSITY"));
+    intensity_preset_t ip = intensity_preset(ilevel);
+    char req[6144]; snprintf(req,sizeof req,"{\"protocol\":\"msearch/0.1\",\"type\":\"request\",\"request_id\":\"t1\",\"mode\":\"%s\",\"input\":{\"text\":\"%s\"},\"search\":{\"use_memory\":true},\"budget\":{\"queries\":%d,\"results_per_query\":%d,\"seconds\":30,\"bytes\":4000000},\"model\":{\"enabled\":false}}",mode,esc,ip.max_queries,ip.max_results);
     protocol_request_t pr; memset(&pr,0,sizeof pr);
     if (protocol_decode_request(req,strlen(req),&pr)!=0) return;
     int m=protocol_mode_from_str(pr.mode);
@@ -135,6 +139,7 @@ static void run_query(ms_db_t *db, search_provider_t *provider, const char *text
     ar.input_text.ptr=pr.text; ar.input_text.len=strlen(pr.text);
     ar.max_queries=pr.max_queries; ar.max_results_per_query=pr.max_results_per_query;
     ar.max_seconds=pr.max_seconds; ar.max_bytes=pr.max_bytes; ar.use_memory=pr.use_memory;
+    ar.source_count=ip.sources; ar.intensity=ilevel;
     ar.model_enabled=pr.model_enabled;
     agent_run(a,&ar,tui_emit,s);
     agent_destroy(a);

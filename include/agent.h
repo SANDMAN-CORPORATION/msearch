@@ -18,6 +18,8 @@ typedef struct {
     size_t max_results_per_query;
     size_t max_seconds;
     size_t max_bytes;
+    size_t source_count;     /* multi-source: max distinct hosts (0 = unlimited) */
+    int    intensity;        /* 0..4 preset level (informational) */
     int use_memory;
     int recrawl_memory;
     int model_enabled;

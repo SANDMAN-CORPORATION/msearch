@@ -84,6 +84,9 @@ typedef struct {
     double authority;
     int blocked;
     rank_breakdown_t br;
+    char host[256];
+    char canon[1024];
+    int  hostidx;
 } row_t;
 
 typedef struct {
@@ -339,65 +342,145 @@ int agent_run(agent_t *a, const agent_request_t *req,
         blocks[nblocks++] = c;
     }
 
-    /* --- Rank + persist + emit --- */
-    size_t total = 0, sources = 0;
+    /* --- Rank (pass 1) --- */
     char seen_url[128][1024]; size_t nseen = 0;
-
     for (size_t bi = 0; bi < nblocks; bi++) {
         collect_t *c = &blocks[bi];
         for (size_t r = 0; r < c->n; r++) {
             if (cancelled(a)) break;
             row_t *row = &c->rows[r];
+            if (url_canonicalize(row->url, row->canon, sizeof row->canon) != 0)
+                snprintf(row->canon, sizeof row->canon, "%s", row->url);
 
-            char canon[1024];
-            if (url_canonicalize(row->url, canon, sizeof canon) != 0) {
-                snprintf(canon, sizeof canon, "%s", row->url);
-            }
-            
-            /* §21 order: canonicalize → memory → duplicate → rank. */
             int64_t link_id = 0;
             double authority = 0.0;
             int blocked = 0;
-            if (db_lookup_link(a->db, canon, &link_id) == 0)
+            if (db_lookup_link(a->db, row->canon, &link_id) == 0)
                 row->memory_link_id = link_id;
-            if (db_lookup_authority(a->db, canon, &authority, &blocked) == 0)
+            if (db_lookup_authority(a->db, row->canon, &authority, &blocked) == 0)
                 row->authority = authority;
             row->blocked = blocked;
-            
+
             double novelty = 1.0;
             for (size_t s = 0; s < nseen; s++)
-                if (strcmp(seen_url[s], canon) == 0) { novelty = 0.5; break; }
+                if (strcmp(seen_url[s], row->canon) == 0) { novelty = 0.5; break; }
             if (nseen < 128)
-                snprintf(seen_url[nseen++], sizeof seen_url[0], "%s", canon);
+                snprintf(seen_url[nseen++], sizeof seen_url[0], "%s", row->canon);
 
             rank_result_ex(plan.items[bi].text, row->title, row->snippet,
                            row->authority, novelty, &row->br);
 
-            if (db_insert_search_result(a->db, row->query_id, a->provider->name,
-                                        row->provider_rank, row->memory_link_id,
-                                        canon, row->title, row->snippet,
-                                        row->published_at, row->br.rank_score,
-                                        NULL) != 0)
-                LOGI("agent_run: db_insert_search_result failed url=%s\n", canon);
-
-            total++;
-            if (!blocked) sources++;
-
-            char eu[1200], et[1024], ep[64];
-            json_escape_into(canon,       eu, sizeof eu);
-            json_escape_into(row->title,  et, sizeof et);
-            json_escape_into(row->perspective, ep, sizeof ep);
-
-            char pl[3072];
-            snprintf(pl, sizeof pl,
-                "{\"url\":\"%s\",\"title\":\"%s\",\"perspective\":\"%s\","
-                "\"lexical_fit\":%.4f,\"phrase_fit\":%.4f,"
-                "\"authority\":%.4f,\"novelty\":%.4f,\"rank_score\":%.4f}",
-                eu, et, ep,
-                row->br.lexical_fit, row->br.phrase_fit,
-                row->br.authority, row->br.novelty, row->br.rank_score);
-            emit(emit_fn, emit_ctx, "result_ranked", pl);
+            const char *h = strstr(row->canon, "://");
+            row->host[0] = 0;
+            if (h) {
+                h += 3;
+                const char *slash = strchr(h, '/');
+                size_t hl = slash ? (size_t)(slash - h) : strlen(h);
+                if (hl >= sizeof row->host) hl = sizeof row->host - 1;
+                memcpy(row->host, h, hl);
+                row->host[hl] = 0;
+            }
         }
+    }
+
+    /* --- Multi-source budget (pass 2: group by host) --- */
+    size_t src_cap = req->source_count ? req->source_count : 1024;
+    if (src_cap > 128) src_cap = 128;
+    char host_names[128][256];
+    double host_max[128];
+    int host_n = 0;
+    for (int s = 0; s < 128; s++) host_max[s] = 0.0;
+    for (size_t bi = 0; bi < nblocks; bi++)
+        for (size_t r = 0; r < blocks[bi].n; r++) {
+            row_t *row = &blocks[bi].rows[r];
+            int found = -1;
+            for (int s = 0; s < host_n; s++)
+                if (strcmp(host_names[s], row->host) == 0) { found = s; break; }
+            if (found < 0 && host_n < 128) {
+                snprintf(host_names[host_n], 256, "%s", row->host);
+                found = host_n++;
+            }
+            row->hostidx = found;
+            if (found >= 0 && row->br.rank_score > host_max[found])
+                host_max[found] = row->br.rank_score;
+        }
+    int host_order[128];
+    for (int s = 0; s < host_n; s++) host_order[s] = s;
+    for (int i = 0; i < host_n; i++)
+        for (int j = i + 1; j < host_n; j++)
+            if (host_max[host_order[j]] > host_max[host_order[i]]) {
+                int t = host_order[i]; host_order[i] = host_order[j]; host_order[j] = t;
+            }
+    int selected_hosts = host_n < (int)src_cap ? host_n : (int)src_cap;
+
+    row_t *sel[1024]; int nsel = 0;
+    size_t per = req->max_results_per_query ? req->max_results_per_query : 10;
+    for (int s = 0; s < selected_hosts; s++) {
+        int hidx = host_order[s];
+        row_t *hrows[1024]; int nh = 0;
+        for (size_t bi = 0; bi < nblocks; bi++)
+            for (size_t r = 0; r < blocks[bi].n; r++) {
+                row_t *row = &blocks[bi].rows[r];
+                if (row->hostidx == hidx && nh < 1024) hrows[nh++] = row;
+            }
+        for (int i = 0; i < nh; i++)
+            for (int j = i + 1; j < nh; j++)
+                if (hrows[j]->br.rank_score > hrows[i]->br.rank_score) {
+                    row_t *t = hrows[i]; hrows[i] = hrows[j]; hrows[j] = t;
+                }
+        for (int i = 0; i < nh && (size_t)i < per && nsel < 1024; i++)
+            sel[nsel++] = hrows[i];
+    }
+    for (int i = 0; i < nsel; i++)
+        for (int j = i + 1; j < nsel; j++)
+            if (sel[j]->br.rank_score > sel[i]->br.rank_score) {
+                row_t *t = sel[i]; sel[i] = sel[j]; sel[j] = t;
+            }
+    int w = 0;
+    for (int i = 0; i < nsel; i++) {
+        int dup = 0;
+        for (int k = 0; k < w; k++)
+            if (strcmp(sel[k]->canon, sel[i]->canon) == 0) { dup = 1; break; }
+        if (!dup) sel[w++] = sel[i];
+    }
+    nsel = w;
+
+    for (int s = 0; s < selected_hosts; s++) {
+        int hidx = host_order[s];
+        char sp[1024];
+        snprintf(sp, sizeof sp,
+            "{\"host\":\"%s\",\"relevance\":%.4f,\"scraped\":true}",
+            host_names[hidx], host_max[hidx]);
+        emit(emit_fn, emit_ctx, "source_ranked", sp);
+    }
+
+    /* --- Persist + emit (pass 3) --- */
+    size_t total = 0, sources = 0;
+    for (int i = 0; i < nsel; i++) {
+        row_t *row = sel[i];
+        if (db_insert_search_result(a->db, row->query_id, a->provider->name,
+                                    row->provider_rank, row->memory_link_id,
+                                    row->canon, row->title, row->snippet,
+                                    row->published_at, row->br.rank_score, NULL) != 0)
+            LOGI("agent_run: db_insert_search_result failed url=%s\n", row->canon);
+
+        total++;
+        if (!row->blocked) sources++;
+
+        char eu[1200], et[1024], ep[64];
+        json_escape_into(row->canon,       eu, sizeof eu);
+        json_escape_into(row->title,       et, sizeof et);
+        json_escape_into(row->perspective, ep, sizeof ep);
+
+        char pl[3072];
+        snprintf(pl, sizeof pl,
+            "{\"url\":\"%s\",\"title\":\"%s\",\"perspective\":\"%s\","
+            "\"lexical_fit\":%.4f,\"phrase_fit\":%.4f,"
+            "\"authority\":%.4f,\"novelty\":%.4f,\"rank_score\":%.4f}",
+            eu, et, ep,
+            row->br.lexical_fit, row->br.phrase_fit,
+            row->br.authority, row->br.novelty, row->br.rank_score);
+        emit(emit_fn, emit_ctx, "result_ranked", pl);
     }
 
     /* M4: INVESTIGATE — fetch top-ranked pages, extract passages, gate evidence. */

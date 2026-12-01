@@ -313,7 +313,8 @@ static void process_url(crawl_shared_t *s, const char *url, int depth) {
 
     ms_mutex_lock(&s->dbmu);
     int rc = db_acquire_page(s->db, &page, NULL);
-    if (rc == 0) s->added++; else s->skipped++;
+    if (rc == 0) { s->added++; registry_mark_scraped(s->db, url, "ok"); }
+    else s->skipped++;
     ms_mutex_unlock(&s->dbmu);
 
     /* Enqueue same-scope links. */
@@ -329,6 +330,7 @@ static void process_url(crawl_shared_t *s, const char *url, int depth) {
             urlparts_t lf; parse_url(fc, &lf);
             if (!in_scope(s, lf.host)) continue;
             ms_mutex_lock(&s->dbmu);
+            registry_upsert(s->db, fc, lf.host, page.title, NULL, NULL, NULL, "crawl", depth + 1);
             edge_add(s->db, url, fc);
             long inbound = edge_inbound(s->db, fc);
             double prio = 1000.0 / (double)(depth + 1) + (double)inbound;

@@ -36,7 +36,12 @@ and stores them in an offline, indexable corpus for research and data science.
 - Autonomous same-host crawler with a persistent, resumable frontier, bounded concurrency,
   per-host politeness (robots + Crawl-delay), sitemap ingestion, and a real crawl-graph dataset.
 - Capability-based acquisition (`msearch add URL` / `msearch crawl URL`): HTML/JSON/XML/CSV/text
-  parsed to passages; PDF/binary stored raw with a parse status — nothing silently dropped.
+  parsed to passages; PDF/binary stored raw with a parse status.
+- Source registry + relevance gate: `msearch discover URL` fills a metadata-only source/links
+  registry; `msearch scrape --relevant "query"` promotes only relevant sources (lazy Range fetch)
+  and scrapes them. Query output lists sources alongside ranked results.
+- Query intensity: `--intensity low|medium|high` (or `MSEARCH_INTENSITY`) scales query breadth,
+  results, source count, and crawl depth in one preset.
 - Explainable ranking: `0.60·lexical + 0.20·phrase + 0.10·authority + 0.10·novelty`.
 - Evidence gating (≥3 passages, ≥2 independent groups, ≥2 scenarios).
 - Three modes: **rank**, **investigate** (fetch + extract + evidence), **research** (claims + gate).
@@ -83,10 +88,14 @@ convenience only — no network calls beyond your OS package manager.
 msearch                       # interactive session (first-run guided setup)
 msearch guide                 # configure optional discovery (SearXNG / Brave)
 msearch "What is the WASI component model?"   # one-shot: local search + rank
-msearch crawl https://example.com            # autonomous same-host crawl (foreground)
+msearch crawl https://example.com            # autonomous same-host scrape (foreground)
 msearch crawl https://example.com --depth 3 --max-pages 200 --workers 8
 msearch crawl --resume         # continue a pending frontier
-msearch crawl --status         # frontier + last-run overview
+msearch crawl --status         # frontier + last run overview
+msearch discover https://example.com         # metadata-only source registry fill
+msearch scrape --relevant "your query"       # relevance-gated scrape of registry
+msearch scrape https://example.com/page      # scrape one URL
+msearch "your query" --intensity high        # query with intensity preset
 msearch add https://example.com/page          # acquire a single page into the corpus
 msearch serve 8765            # local HTTP API on 127.0.0.1:8765
 msearch export corpus.json    # dump the corpus as JSON (data science)
@@ -120,8 +129,11 @@ Run `msearch guide` for a guided, validating setup that writes `~/.msearch/confi
   (`started`, `query_planned`, `result_ranked`, `page_fetched`, `claim_scored`, `completed`).
 - `POST http://127.0.0.1:8765/crawl` with `{"url":...,"depth":4,"max_pages":500,"scope":"host"}`
   enqueues a crawl (non-blocking, `202 Accepted`).
+- `POST http://127.0.0.1:8765/scrape` with `{"query":...,"intensity":2}` relevance-gates the
+  source registry and scrapes (non-blocking).
 - `GET http://127.0.0.1:8765/crawl/status` returns frontier counts
   (`{"pending":..,"active":..,"done":..,"failed":..,"skipped":..}`).
+- `GET http://127.0.0.1:8765/registry/status` returns `{total,scraped,pending}`.
 
 See [docs/HTTP_API.md](docs/HTTP_API.md).
 

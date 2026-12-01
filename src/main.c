@@ -29,6 +29,9 @@
 #include "net.h"
 #include "ollama.h"
 #include "guide.h"
+#include "discover.h"
+#include "relevance.h"
+#include "intensity.h"
 
 static void env_set(const char *k, const char *v) {
 #ifdef _WIN32
@@ -141,7 +144,7 @@ static int run_add(const char *mem_path, const char *url) {
     int ac = db_acquire_page(db, &page, &page_id);
     int ret;
     if (ac == 1) { printf("duplicate (no-op): %s\n", fr.final_url); ret = 0; }
-    else if (ac == 0) { printf("stored page %lld: %s (%zu passages)\n", (long long)page_id, fr.final_url, er.passage_count); ret = 0; }
+    else if (ac == 0) { printf("stored page %lld: %s (%zu passages)\n", (long long)page_id, fr.final_url, er.passage_count); ret = 0; registry_mark_scraped(db, fr.final_url, "ok"); }
     else { fprintf(stderr, "msearch add: db write failed\n"); ret = 1; }
 
     extract_result_free(&er);
@@ -160,6 +163,8 @@ static int run_admin(const char *mem_path, const char *cmd, const char *url, con
     char sql[2048]; char *err = NULL; int rc = 0;
     if (strcmp(cmd, "forget") == 0) {
         snprintf(sql, sizeof sql, "DELETE FROM link WHERE canonical_url='%s'", canon);
+        sqlite3_exec(h, sql, NULL, NULL, NULL);
+        snprintf(sql, sizeof sql, "DELETE FROM source_registry WHERE url='%s'", canon);
     } else if (strcmp(cmd, "recrawl") == 0) {
         snprintf(sql, sizeof sql,
             "UPDATE source SET recrawl=1 WHERE id=(SELECT source_id FROM link WHERE canonical_url='%s')", canon);
@@ -571,6 +576,59 @@ int main(int argc, char **argv) {
         return rc;
     }
 
+    /* msearch discover <url> — metadata-only registry fill (no corpus scrape). */
+    if (argc >= 2 && strcmp(argv[1], "discover") == 0) {
+        const char *url = argc >= 3 ? argv[2] : "";
+        if (!url[0]) { printf("usage: msearch discover <url> [--max-pages N] [--scope host|domain] [--allow-external]\n"); curl_global_cleanup(); return 1; }
+        int max_pages = 200, allow_ext = 0;
+        const char *scope = "host";
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "--max-pages") && i + 1 < argc) max_pages = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--scope") && i + 1 < argc) scope = argv[++i];
+            else if (!strcmp(argv[i], "--allow-external")) allow_ext = 1;
+        }
+        int rc = discover_site(url, max_pages, scope, allow_ext, crawl_progress_print, NULL, (volatile int *)&g_cancel);
+        provider->close(provider);
+        db_close(db);
+        curl_global_cleanup();
+        return rc;
+    }
+
+    /* msearch scrape <url> | --relevant "<query>" | (bare = drain frontier). */
+    if (argc >= 2 && strcmp(argv[1], "scrape") == 0) {
+        const char *url = "", *query = "";
+        int relevant = 0;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--relevant") && i + 1 < argc) { query = argv[++i]; relevant = 1; }
+            else if (!url[0]) url = argv[i];
+        }
+        volatile int *cancel = (volatile int *)&g_cancel;
+        ms_db_t *cdb = NULL;
+        int rc = 0;
+        if (db_corpus_open_rw(mem_path, &cdb) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
+        if (relevant) {
+            intensity_preset_t pr = intensity_preset(intensity_parse(getenv("MSEARCH_INTENSITY")));
+            int n = relevance_gate(cdb, query, pr.threshold, pr.sources * 4, cancel);
+            if (n <= 0) {
+                printf("No relevant registry sources. Seed with: msearch discover <url>\n");
+                rc = 0;
+            } else {
+                printf("promoted %d source(s); draining...\n", n);
+                rc = crawl_drain(NULL, crawl_progress_print, NULL, cancel);
+            }
+        } else if (url[0]) {
+            frontier_enqueue(cdb, url, 0, 1000000.0);
+            rc = crawl_drain(NULL, crawl_progress_print, NULL, cancel);
+        } else {
+            rc = crawl_drain(NULL, crawl_progress_print, NULL, cancel);
+        }
+        db_close(cdb);
+        provider->close(provider);
+        db_close(db);
+        curl_global_cleanup();
+        return rc;
+    }
+
     /* msearch worker — drain the persistent frontier in the foreground. */
     if (argc >= 2 && strcmp(argv[1], "worker") == 0) {
         int n = worker_loop();
@@ -630,13 +688,30 @@ int main(int argc, char **argv) {
 
     int rc;
     if (argc > 1 && !cli) {
+        int auto_scrape = 0;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--auto-scrape") == 0) auto_scrape = 1;
+            else if (strcmp(argv[i], "--intensity") == 0 && i + 1 < argc) env_set("MSEARCH_INTENSITY", argv[++i]);
+        }
         char buf[4096]; buf[0] = 0;
         int first = 1;
         for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--cli") == 0) continue;
+            if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--cli") == 0 ||
+                strcmp(argv[i], "--auto-scrape") == 0) continue;
+            if (strcmp(argv[i], "--intensity") == 0) { i++; continue; }
             if (!first) strncat(buf, " ", sizeof buf - strlen(buf) - 1);
             strncat(buf, argv[i], sizeof buf - strlen(buf) - 1);
             first = 0;
+        }
+        if (buf[0] && auto_scrape) {
+            ms_db_t *cdb = NULL;
+            if (db_corpus_open_rw(mem_path, &cdb) == 0) {
+                intensity_preset_t ip = intensity_preset(intensity_parse(getenv("MSEARCH_INTENSITY")));
+                int n = relevance_gate(cdb, buf, ip.threshold, ip.sources * 4, (volatile int *)&g_cancel);
+                db_close(cdb);
+                if (n > 0) crawl_drain(NULL, crawl_progress_print, NULL, (volatile int *)&g_cancel);
+                else fprintf(stderr, "auto-scrape: no relevant registry sources (run: msearch discover <url>)\n");
+            }
         }
         if (buf[0]) { rc = cli_run_one_ex(db, provider, buf, (volatile int *)&g_cancel, json); }
         else { if (isatty(0)) welcome(); rc = cli_run_loop_ex(db, provider, (volatile int *)&g_cancel, json); }

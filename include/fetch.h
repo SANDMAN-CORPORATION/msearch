@@ -26,6 +26,20 @@ typedef int (*fetch_fn_t)(const char *url, fetch_result_t *out,
 void fetch_set_ops(fetch_fn_t fn);
 fetch_fn_t fetch_get_ops(void);
 
+/* Range fetch (bytes start..end) for cheap metadata reads. Falls back to the
+   full body capped at max_bytes if the server ignores Range. SSRF policy is
+   identical to fetch_url. Returns 0 on success. */
+int fetch_url_range(const char *url, fetch_result_t *out,
+                    long range_start, long range_end,
+                    long timeout_ms, size_t max_bytes,
+                    volatile int *cancel, char *err, size_t errsz);
+
+typedef int (*fetch_range_fn_t)(const char *url, fetch_result_t *out,
+                                long range_start, long range_end,
+                                long timeout_ms, size_t max_bytes,
+                                volatile int *cancel, char *err, size_t errsz);
+void fetch_range_set_ops(fetch_range_fn_t fn);
+
 void fetch_result_free(fetch_result_t *r);
 
 /* SSRF: returns 0 if host resolves only to public addresses, -1 otherwise. */

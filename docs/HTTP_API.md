@@ -65,6 +65,27 @@ GET /crawl/status
 {"pending":12,"active":1,"done":340,"failed":3,"skipped":8}
 ```
 
+## Scrape + registry
+
+```
+POST /scrape
+Content-Type: application/json
+
+{"query":"wasi","intensity":2}
+```
+
+Relevance-gates the `source_registry` against `query` (intensity 0..4 preset) and promotes
+matching sources to the frontier, then scrapes in the background (`202 Accepted`,
+`{"ok":true,"promoted":N}`).
+
+```
+GET /registry/status
+```
+
+```json
+{"total":120,"scraped":80,"pending":40}
+```
+
 ## Examples
 
 ```sh
@@ -72,6 +93,8 @@ curl "http://127.0.0.1:8765/search?q=wasi"
 curl "http://127.0.0.1:8765/search?q=wasi&mode=investigate"
 curl -X POST "http://127.0.0.1:8765/crawl" -d '{"url":"https://example.com","depth":3}'
 curl "http://127.0.0.1:8765/crawl/status"
+curl -X POST "http://127.0.0.1:8765/scrape" -d '{"query":"wasi","intensity":2}'
+curl "http://127.0.0.1:8765/registry/status"
 ```
 
 ## Notes

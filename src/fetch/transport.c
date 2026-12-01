@@ -44,9 +44,10 @@ static char *normalize_media_type(const char *ct) {
     return j ? strdup(buf) : NULL;
 }
 
-static int fetch_url_curl(const char *url, fetch_result_t *out,
+static int do_fetch(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
-              volatile int *cancel, char *err, size_t errsz) {
+              volatile int *cancel, char *err, size_t errsz,
+              long range_start, long range_end) {
     memset(out, 0, sizeof *out);
     if (max_bytes == 0) max_bytes = 4u * 1024u * 1024u;
 
@@ -104,6 +105,11 @@ static int fetch_url_curl(const char *url, fetch_result_t *out,
     CURL *c = curl_easy_init();
     if (!c) { snprintf(err, errsz, "curl init failed"); return -1; }
     curl_easy_setopt(c, CURLOPT_URL, url);
+    if (range_start >= 0) {
+        char rng[64];
+        snprintf(rng, sizeof rng, "%ld-%ld", range_start, range_end);
+        curl_easy_setopt(c, CURLOPT_RANGE, rng);
+    }
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "msearch/0.1");
@@ -180,7 +186,28 @@ void fetch_result_free(fetch_result_t *r) {
 }
 
 /* ---- test seam: dispatch through an installable fetcher ---- */
+static int fetch_url_curl(const char *url, fetch_result_t *out,
+                          long timeout_ms, size_t max_bytes,
+                          volatile int *cancel, char *err, size_t errsz);
+static int fetch_url_range_curl(const char *url, fetch_result_t *out,
+                                long range_start, long range_end, long timeout_ms,
+                                size_t max_bytes, volatile int *cancel,
+                                char *err, size_t errsz);
 static fetch_fn_t g_fetch = fetch_url_curl;
+static fetch_range_fn_t g_fetch_range = fetch_url_range_curl;
+
+static int fetch_url_curl(const char *url, fetch_result_t *out,
+              long timeout_ms, size_t max_bytes,
+              volatile int *cancel, char *err, size_t errsz) {
+    return do_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz, -1, -1);
+}
+
+static int fetch_url_range_curl(const char *url, fetch_result_t *out,
+              long range_start, long range_end, long timeout_ms, size_t max_bytes,
+              volatile int *cancel, char *err, size_t errsz) {
+    return do_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz,
+                    range_start, range_end);
+}
 
 int fetch_url(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
@@ -190,3 +217,14 @@ int fetch_url(const char *url, fetch_result_t *out,
 
 void fetch_set_ops(fetch_fn_t fn) { g_fetch = fn ? fn : fetch_url_curl; }
 fetch_fn_t fetch_get_ops(void) { return g_fetch; }
+
+int fetch_url_range(const char *url, fetch_result_t *out,
+                    long range_start, long range_end, long timeout_ms, size_t max_bytes,
+                    volatile int *cancel, char *err, size_t errsz) {
+    return g_fetch_range(url, out, range_start, range_end, timeout_ms, max_bytes,
+                         cancel, err, errsz);
+}
+
+void fetch_range_set_ops(fetch_range_fn_t fn) {
+    g_fetch_range = fn ? fn : fetch_url_range_curl;
+}
