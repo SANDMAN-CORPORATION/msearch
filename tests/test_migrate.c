@@ -52,7 +52,7 @@ int main(void) {
     sqlite3 *h = NULL;
     if (sqlite3_open(path, &h) != SQLITE_OK) { fprintf(stderr, "open failed\n"); return 1; }
 
-    if (schema_version(h) != 6) { fprintf(stderr, "schema_version != 6 (got %ld)\n", schema_version(h)); return 1; }
+    if (schema_version(h) != 7) { fprintf(stderr, "schema_version != 7 (got %ld)\n", schema_version(h)); return 1; }
     if (!table_exists(h, "frontier")) { fprintf(stderr, "no frontier\n"); return 1; }
     if (!table_exists(h, "crawl_host_state")) { fprintf(stderr, "no crawl_host_state\n"); return 1; }
     if (!table_exists(h, "crawl_run")) { fprintf(stderr, "no crawl_run\n"); return 1; }
@@ -69,11 +69,11 @@ int main(void) {
     ms_db_t *db = NULL;
     if (db_corpus_open_rw(path, &db) != 0) { fprintf(stderr, "open_rw failed\n"); return 1; }
     sqlite3 *h2 = db_handle(db);
-    if (schema_version(h2) != 6) { fprintf(stderr, "re-migrate version != 6\n"); return 1; }
+    if (schema_version(h2) != 7) { fprintf(stderr, "re-migrate version != 7\n"); return 1; }
     if (!table_exists(h2, "edge")) { fprintf(stderr, "edge not recreated\n"); return 1; }
     /* Idempotent second call. */
     if (db_migrate(h2) != 0) { fprintf(stderr, "second migrate failed\n"); return 1; }
-    if (schema_version(h2) != 6) { fprintf(stderr, "version drifted\n"); return 1; }
+    if (schema_version(h2) != 7) { fprintf(stderr, "version drifted\n"); return 1; }
 
     /* Frontier helpers. */
     if (frontier_enqueue(db, "https://a.test/x", 0, 1.0) != 1) { fprintf(stderr, "enqueue new != 1\n"); return 1; }
@@ -114,4 +114,5 @@ int main(void) {
     printf("test_migrate: ok\n");
     return 0;
 }
+
 

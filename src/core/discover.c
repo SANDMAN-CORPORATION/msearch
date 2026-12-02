@@ -122,6 +122,22 @@ static int extract_loc(const char *body, char out[][1024], int max) {
     return n;
 }
 
+/* Enqueue Sitemap: URLs declared in a host's robots.txt (already cached). */
+static void enqueue_robots_sitemaps(ms_db_t *db, dqueue_t *q, const char *host, int depth) {
+    char body[8192]; long long ts = 0;
+    if (robots_cache_get(db, host, body, sizeof body, &ts) != 0) return;
+    const char *p = body;
+    while ((p = strstr(p, "Sitemap:")) != NULL) {
+        p += 8;
+        while (*p == ' ' || *p == '\t') p++;
+        const char *e = p;
+        while (*e && *e != '\n' && *e != '\r') e++;
+        size_t l = (size_t)(e - p);
+        if (l > 0 && l < 1024) { char u[1024]; memcpy(u, p, l); u[l] = 0; qpush(q, u, depth); }
+        p = e;
+    }
+}
+
 int discover_site(const char *seed, int max_pages, const char *scope,
                   int allow_external, crawl_progress_fn2 on_progress, void *ctx,
                   volatile int *cancel) {
@@ -141,6 +157,12 @@ int discover_site(const char *seed, int max_pages, const char *scope,
 
     dqueue_t q = {0};
     qpush(&q, canon, 0);
+    /* Proactively seed /sitemap.xml so its <loc> URLs are harvested. */
+    {
+        char sm[1024];
+        snprintf(sm, sizeof sm, "%s://%s/sitemap.xml", up.scheme, up.host);
+        qpush(&q, sm, 0);
+    }
     char seen[512][1024]; int nseen = 0;
     int total = 0, added = 0;
     long long start = 0;
@@ -159,6 +181,7 @@ int discover_site(const char *seed, int max_pages, const char *scope,
         dparts_t ip; parse_url(it.url, &ip);
         if (!in_scope(ip.host, host0, domain0, scope, allow_external)) continue;
         if (!robots_check(db, ip.host, ip.scheme, ip.path, cancel)) continue;
+        enqueue_robots_sitemaps(db, &q, ip.host, it.depth);
 
         fetch_result_t fr; char e[128] = {0};
         if (fetch_url(it.url, &fr, 15000, 4u * 1024u * 1024u, cancel, e, sizeof e) != 0) continue;

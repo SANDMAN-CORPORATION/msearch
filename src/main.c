@@ -32,6 +32,8 @@
 #include "discover.h"
 #include "relevance.h"
 #include "intensity.h"
+#include "collections.h"
+#include "tips.h"
 
 static void env_set(const char *k, const char *v) {
 #ifdef _WIN32
@@ -57,6 +59,13 @@ static long corpus_page_count(const char *mem_path) {
 static volatile sig_atomic_t g_cancel = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
 
+static void maybe_tip(const char *action, const char *mem_path, int suppressed) {
+    tips_stats_t st;
+    memset(&st, 0, sizeof st);
+    st.pages = corpus_page_count(mem_path);
+    tips_emit(stdout, action, &st, suppressed);
+}
+
 static void ensure_dir(const char *p) {
     struct stat st;
     if (stat(p, &st) != 0) mkdir(p, 0700);
@@ -69,6 +78,7 @@ static int run_add(const char *mem_path, const char *url) {
         fprintf(stderr, "msearch: cannot open corpus read-write: %s\n", mem_path);
         return 1;
     }
+    sqlite3 *h = db_handle(db);
     fetch_result_t fr;
     char err[256] = {0};
     long timeout = 15000;
@@ -144,7 +154,8 @@ static int run_add(const char *mem_path, const char *url) {
     int ac = db_acquire_page(db, &page, &page_id);
     int ret;
     if (ac == 1) { printf("duplicate (no-op): %s\n", fr.final_url); ret = 0; }
-    else if (ac == 0) { printf("stored page %lld: %s (%zu passages)\n", (long long)page_id, fr.final_url, er.passage_count); ret = 0; registry_mark_scraped(db, fr.final_url, "ok"); }
+    else if (ac == 0) { printf("stored page %lld: %s (%zu passages)\n", (long long)page_id, fr.final_url, er.passage_count); ret = 0; registry_mark_scraped(db, fr.final_url, "ok");
+        char coll[256]; if (collection_current(h, coll, sizeof coll) == 0) collection_label(h, page_id, coll); }
     else { fprintf(stderr, "msearch add: db write failed\n"); ret = 1; }
 
     extract_result_free(&er);
@@ -200,7 +211,7 @@ static void json_str(FILE *f, const char *s) {
     fputc('"', f);
 }
 
-static int run_export(const char *mem_path, const char *file) {
+static int run_export(const char *mem_path, const char *file, const char *coll) {
     ms_db_t *db = NULL;
     if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); return 1; }
     sqlite3 *h = db_handle(db);
@@ -209,10 +220,21 @@ static int run_export(const char *mem_path, const char *file) {
     fputs("[\n", f);
     sqlite3_stmt *st = NULL;
     int first = 1;
-    if (sqlite3_prepare_v2(h,
+    const char *sql =
         "SELECT l.canonical_url, pg.title, pg.content_type, pg.bytes, p.ordinal, p.text "
-        "FROM link l JOIN page pg ON pg.link_id=l.id JOIN passage p ON p.page_id=pg.id "
-        "ORDER BY l.id, p.ordinal", -1, &st, NULL) == SQLITE_OK) {
+        "FROM link l JOIN page pg ON pg.link_id=l.id JOIN passage p ON p.page_id=pg.id ";
+    char sqlbuf[1024];
+    if (coll && coll[0]) {
+        snprintf(sqlbuf, sizeof sqlbuf,
+            "%sWHERE EXISTS (SELECT 1 FROM page_collection pc JOIN collection c ON c.id=pc.collection_id "
+            "  WHERE pc.page_id=pg.id AND c.name=?) ORDER BY l.id, p.ordinal", sql);
+        sql = sqlbuf;
+    } else {
+        snprintf(sqlbuf, sizeof sqlbuf, "%sORDER BY l.id, p.ordinal", sql);
+        sql = sqlbuf;
+    }
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        if (coll && coll[0]) sqlite3_bind_text(st, 1, coll, -1, SQLITE_STATIC);
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *url = (const char *)sqlite3_column_text(st, 0);
             const char *title = (const char *)sqlite3_column_text(st, 1);
@@ -237,6 +259,9 @@ static int run_export(const char *mem_path, const char *file) {
 }
 
 static int use_color(void) {
+    if (cli_plain()) return 0;
+    const char *nc = getenv("NO_COLOR");
+    if (nc && nc[0]) return 0;
     const char *t = getenv("TERM");
     return isatty(1) && t && strcmp(t, "dumb") != 0;
 }
@@ -259,33 +284,38 @@ static void welcome(void) {
 
 static void usage(void) {
     int c = use_color();
-    const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
+    const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *D = c ? "\033[2m" : "", *R = c ? "\033[0m" : "";
     printf("%s%sUSAGE%s\n", B, C, R);
     printf(
 "Meta Search — local-first meta-search & web crawler (Sandman Corporation)\n\n"
-"USAGE\n"
-"  msearch                       full-screen app (menu, charts)\n"
+"SEARCH\n"
+"  msearch                       full-screen app (type to search)\n"
 "  msearch --cli                 classic developer CLI\n"
 "  msearch \"question\"            one-shot: web search + rank\n"
 "  msearch --json \"question\"     one-shot NDJSON (scripts)\n"
-"  msearch --yes                 auto-confirm autofix (non-interactive)\n"
-"  msearch add <url>             fetch a page into the corpus\n"
- "  msearch crawl <url>           crawl a site (same-host) into Local Datasets\n"
- "  msearch crawl --resume        continue a pending frontier\n"
- "  msearch crawl --status        frontier + last-run overview\n"
- "  msearch guide                 configure optional discovery (SearXNG / Brave)\n"
-"  msearch update                pull latest + rebuild\n"
-"  msearch report                write a session report\n"
-"  msearch serve [port]          local HTTP API (default 8765)\n"
-"  msearch stats                 corpus overview (charts)\n"
 "  msearch query \"<terms>\"        deterministic full-text search\n"
+"COLLECT\n"
+"  msearch add <url> [<url> ...] fetch page(s) into the corpus\n"
+"  msearch crawl <url>           crawl a site (same-host) into Local Datasets\n"
+"  msearch crawl --resume        continue a pending frontier\n"
+"  msearch crawl --status        frontier + last-run overview\n"
+"  msearch discover <url>        metadata-only source registry fill\n"
+"  msearch scrape --relevant \"q\" relevance-gated scrape of the registry\n"
+"ORGANIZE\n"
+"  msearch collections [list|new|use|rename|rm|label]\n"
+"  msearch stats [collection]    corpus / per-collection overview\n"
 "  msearch graph                 near-duplicate clusters\n"
-"  msearch export <fmt> <file>   export: md|json|csv|graph|bib\n"
+"  msearch export <fmt> <file> [collection]   md|json|csv|graph|bib\n"
+"LEARN\n"
+"  msearch learn [collect|search|organize|export]\n"
+"  msearch guide                 configure optional discovery (SearXNG / Brave)\n"
+"META\n"
+"  msearch serve [port]          local HTTP API (default 8765)\n"
 "  msearch promote|policy|forget|recrawl <url> [arg]\n"
-"  msearch doctor                environment check\n"
-"  msearch help | version\n\n"
- "Providers: MSEARCH_PROVIDER=native|local|stub|web|ddg|brave|searxng (default: native)\n"
+"  msearch update | report | doctor | help | version\n\n"
+"Providers: MSEARCH_PROVIDER=native|local|stub|web|ddg|brave|searxng (default: native)\n"
 "Modes:     Digital World (online) / Local Datasets (offline) — auto-detected\n"
+"Output:    --plain (line records)  --no-color  --border  --json\n"
 "Corpus:    ~/.msearch/memory.db (override: MSEARCH_MEMORY)\n"
 "Docs:      docs/USER_GUIDE.md\n");
 }
@@ -380,6 +410,15 @@ int main(int argc, char **argv) {
 #endif
     int assume_yes = 0;
     for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--yes") == 0) assume_yes = 1;
+    {
+        int opt_plain = 0, opt_no_color = 0, opt_border = 0;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--plain") == 0) opt_plain = 1;
+            else if (strcmp(argv[i], "--no-color") == 0) opt_no_color = 1;
+            else if (strcmp(argv[i], "--border") == 0) opt_border = 1;
+        }
+        cli_set_output(opt_plain, opt_no_color, opt_border);
+    }
 
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) {
         fprintf(stderr, "msearch: fatal: curl_global_init failed\n");
@@ -463,6 +502,12 @@ int main(int argc, char **argv) {
         curl_global_cleanup();
         return rc;
     }
+    /* msearch learn — short interactive data-science lessons. */
+    if (argc >= 2 && strcmp(argv[1], "learn") == 0) {
+        int rc = tips_lesson(argc >= 3 ? argv[2] : NULL, stdout);
+        curl_global_cleanup();
+        return rc;
+    }
     /* No args + non-TTY: show usage instead of blocking on stdin. */
     if (argc < 2 && !isatty(0)) {
         usage();
@@ -472,8 +517,26 @@ int main(int argc, char **argv) {
 
     /* msearch add URL — acquisition path (corpus RW), before session setup. */
     if (argc >= 2 && strcmp(argv[1], "add") == 0) {
-        if (argc < 3) { fprintf(stderr, "usage: msearch add URL\n"); curl_global_cleanup(); return 1; }
-        int rc = run_add(mem_path, argv[2]);
+        int rc = 0, n = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
+                const char *list = argv[++i];
+                FILE *lf = fopen(list, "r");
+                if (!lf) { fprintf(stderr, "cannot read list: %s\n", list); rc = 1; continue; }
+                char line[2048];
+                while (fgets(line, sizeof line, lf)) {
+                    size_t z = strlen(line);
+                    while (z && (line[z-1] == '\n' || line[z-1] == '\r' || line[z-1] == ' ')) line[--z] = 0;
+                    if (line[0]) { if (run_add(mem_path, line) != 0) rc = 1; n++; }
+                }
+                fclose(lf);
+                continue;
+            }
+            if (run_add(mem_path, argv[i]) != 0) rc = 1;
+            n++;
+        }
+        if (n == 0) { fprintf(stderr, "usage: msearch add <url> [<url> ...] [--file <list>]\n"); curl_global_cleanup(); return 1; }
+        maybe_tip("add", mem_path, cli_plain() || !isatty(1) || assume_yes);
         curl_global_cleanup();
         return rc;
     }
@@ -493,20 +556,61 @@ int main(int argc, char **argv) {
         return http_serve(mem_path, port, (volatile int *)&g_cancel);
     }
 
-    /* Export the corpus (data science + AI + human). msearch export <fmt> <file>. */
+    /* Named collections (many-to-many labels). msearch collections ... */
+    if (argc >= 2 && strcmp(argv[1], "collections") == 0) {
+        ms_db_t *db = NULL;
+        if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
+        sqlite3 *h = db_handle(db);
+        const char *sub = argc >= 3 ? argv[2] : "list";
+        int rc = 0;
+        if (strcmp(sub, "list") == 0) {
+            rc = collections_list(h, stdout);
+        } else if (strcmp(sub, "new") == 0 && argc >= 4) {
+            int id = collection_create(h, argv[3]);
+            printf(id > 0 ? "created collection '%s'\n" : "collection '%s' exists\n", argv[3]);
+        } else if (strcmp(sub, "use") == 0 && argc >= 4) {
+            if (collection_use(h, argv[3]) == 0) printf("active collection: %s\n", argv[3]);
+            else { fprintf(stderr, "no such collection: %s\n", argv[3]); rc = 1; }
+        } else if (strcmp(sub, "rename") == 0 && argc >= 5) {
+            if (collection_rename(h, argv[3], argv[4]) == 0) printf("renamed '%s' -> '%s'\n", argv[3], argv[4]);
+            else { fprintf(stderr, "rename failed\n"); rc = 1; }
+        } else if (strcmp(sub, "rm") == 0 && argc >= 4) {
+            if (collection_delete(h, argv[3]) == 0) printf("deleted collection '%s'\n", argv[3]);
+            else { fprintf(stderr, "no such collection: %s\n", argv[3]); rc = 1; }
+        } else if (strcmp(sub, "label") == 0 && argc >= 5) {
+            char canon[1024]; if (url_canonicalize(argv[3], canon, sizeof canon) != 0) snprintf(canon, sizeof canon, "%s", argv[3]);
+            sqlite3_stmt *st = NULL; long long pid = 0;
+            if (sqlite3_prepare_v2(h, "SELECT p.id FROM link l JOIN page p ON p.link_id=l.id WHERE l.canonical_url=?", -1, &st, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(st, 1, canon, -1, SQLITE_STATIC);
+                if (sqlite3_step(st) == SQLITE_ROW) pid = sqlite3_column_int64(st, 0);
+                sqlite3_finalize(st);
+            }
+            if (pid > 0) { collection_label(h, pid, argv[4]); printf("labeled %s into '%s'\n", canon, argv[4]); }
+            else { fprintf(stderr, "page not found: %s\n", canon); rc = 1; }
+        } else {
+            fprintf(stderr, "usage: msearch collections [list|new <n>|use <n>|rename <a> <b>|rm <n>|label <url> <n>]\n");
+            rc = 1;
+        }
+        db_close(db);
+        curl_global_cleanup();
+        return rc;
+    }
+
+    /* Export the corpus (data science + AI + human). msearch export <fmt> <file> [collection]. */
     if (argc >= 2 && strcmp(argv[1], "export") == 0) {
-        if (argc < 4) { fprintf(stderr, "usage: msearch export <json|csv|md|graph|bib> <file>\n"); curl_global_cleanup(); return 1; }
+        if (argc < 4) { fprintf(stderr, "usage: msearch export <json|csv|md|graph|bib> <file> [collection]\n"); curl_global_cleanup(); return 1; }
         const char *fmt = argv[2];
         const char *file = argv[3];
+        const char *coll = argc >= 5 ? argv[4] : NULL;
         ms_db_t *db = NULL;
         if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
         sqlite3 *h = db_handle(db);
         int rc;
-        if (strcmp(fmt, "json") == 0) rc = run_export(mem_path, file);
-        else if (strcmp(fmt, "csv") == 0) rc = export_csv(h, file);
-        else if (strcmp(fmt, "md") == 0) rc = export_md(h, file);
+        if (strcmp(fmt, "json") == 0) rc = run_export(mem_path, file, coll);
+        else if (strcmp(fmt, "csv") == 0) rc = export_csv_col(h, file, coll);
+        else if (strcmp(fmt, "md") == 0) rc = export_md_col(h, file, coll);
         else if (strcmp(fmt, "graph") == 0) rc = export_graph(h, file);
-        else if (strcmp(fmt, "bib") == 0) rc = export_bib(h, file);
+        else if (strcmp(fmt, "bib") == 0) rc = export_bib_col(h, file, coll);
         else { fprintf(stderr, "unknown format: %s\n", fmt); rc = 1; }
         db_close(db);
         curl_global_cleanup();
@@ -514,13 +618,13 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    /* Local deterministic queries + viz. msearch stats|query|graph. */
+    /* Local deterministic queries + viz. msearch stats [collection]|query|graph. */
     if (argc >= 2 && (strcmp(argv[1],"stats")==0 || strcmp(argv[1],"query")==0 || strcmp(argv[1],"graph")==0)) {
         ms_db_t *db = NULL;
         if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
         sqlite3 *h = db_handle(db);
         int rc;
-        if (strcmp(argv[1],"stats")==0) rc = cmd_stats(h, stdout);
+        if (strcmp(argv[1],"stats")==0) rc = (argc >= 3) ? collection_stats(h, argv[2], stdout) : cmd_stats(h, stdout);
         else if (strcmp(argv[1],"graph")==0) rc = cmd_graph(h, stdout);
         else rc = cmd_query(h, argc >= 3 ? argv[2] : "", stdout);
         db_close(db);
@@ -570,6 +674,7 @@ int main(int argc, char **argv) {
     /* msearch crawl <url> — persistent frontier crawler (foreground by default). */
     if (argc >= 2 && strcmp(argv[1], "crawl") == 0) {
         int rc = run_crawl(mem_path, argc, argv);
+        maybe_tip("crawl", mem_path, cli_plain() || !isatty(1) || assume_yes);
         provider->close(provider);
         db_close(db);
         curl_global_cleanup();
@@ -697,7 +802,8 @@ int main(int argc, char **argv) {
         int first = 1;
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--cli") == 0 ||
-                strcmp(argv[i], "--auto-scrape") == 0) continue;
+                strcmp(argv[i], "--auto-scrape") == 0 || strcmp(argv[i], "--plain") == 0 ||
+                strcmp(argv[i], "--no-color") == 0 || strcmp(argv[i], "--border") == 0) continue;
             if (strcmp(argv[i], "--intensity") == 0) { i++; continue; }
             if (!first) strncat(buf, " ", sizeof buf - strlen(buf) - 1);
             strncat(buf, argv[i], sizeof buf - strlen(buf) - 1);

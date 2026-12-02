@@ -3,6 +3,7 @@
 #include "fetch.h"
 #include "extract.h"
 #include "db.h"
+#include "collections.h"
 #include "url.h"
 #include "ms_compat.h"
 #include <curl/curl.h>
@@ -312,8 +313,11 @@ static void process_url(crawl_shared_t *s, const char *url, int depth) {
     page.parse_note = parse_note;
 
     ms_mutex_lock(&s->dbmu);
-    int rc = db_acquire_page(s->db, &page, NULL);
-    if (rc == 0) { s->added++; registry_mark_scraped(s->db, url, "ok"); }
+    int64_t page_id = 0;
+    int rc = db_acquire_page(s->db, &page, &page_id);
+    if (rc == 0) { s->added++; registry_mark_scraped(s->db, url, "ok");
+        char coll[256]; if (collection_current(db_handle(s->db), coll, sizeof coll) == 0 && page_id > 0)
+            collection_label(db_handle(s->db), page_id, coll); }
     else s->skipped++;
     ms_mutex_unlock(&s->dbmu);
 

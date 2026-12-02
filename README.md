@@ -42,6 +42,14 @@ and stores them in an offline, indexable corpus for research and data science.
   and scrapes them. Query output lists sources alongside ranked results.
 - Query intensity: `--intensity low|medium|high` (or `MSEARCH_INTENSITY`) scales query breadth,
   results, source count, and crawl depth in one preset.
+- Named collections (datasets): label pages into many-to-many collections
+  (`msearch collections new|use|list|rename|rm|label`), then scope `stats`/`export` to one.
+- Search-engine feel: `!gh`/`!yt`/`!so`/`!w`/`!mdn` scope a query to a host, `!!` forces online,
+  results show host chips + a facet line, and empty states suggest the next move.
+- Rookie-to-data-scientist guidance: just-in-time tips after add/crawl/search/export and
+  `msearch learn collect|search|organize|export` short lessons.
+- TTY-aware output: color only on a terminal, honors `NO_COLOR`, `--no-color`, `--plain`
+  (one record per line), `--border`, and `--json` (NDJSON, no ANSI).
 - Explainable ranking: `0.60·lexical + 0.20·phrase + 0.10·authority + 0.10·novelty`.
 - Evidence gating (≥3 passages, ≥2 independent groups, ≥2 scenarios).
 - Three modes: **rank**, **investigate** (fetch + extract + evidence), **research** (claims + gate).
@@ -97,6 +105,13 @@ msearch scrape --relevant "your query"       # relevance-gated scrape of registr
 msearch scrape https://example.com/page      # scrape one URL
 msearch "your query" --intensity high        # query with intensity preset
 msearch add https://example.com/page          # acquire a single page into the corpus
+msearch add <url1> <url2> --file list.txt      # bulk acquire
+msearch collections new research               # create a named dataset
+msearch collections use research              # switch the active dataset
+msearch collections list                      # list datasets + page counts
+msearch stats research                        # per-collection overview
+msearch export csv out.csv research           # export one dataset for pandas/R
+msearch learn collect                         # short data-science lesson
 msearch serve 8765            # local HTTP API on 127.0.0.1:8765
 msearch export corpus.json    # dump the corpus as JSON (data science)
 msearch promote https://example.com/page      # mark a source preferred

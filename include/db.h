@@ -70,6 +70,10 @@ int  db_corpus_integrity_check(ms_db_t *db);
 /* ---- schema migration (v4 -> v5): frontier, host state, runs, robots, edges ---- */
 int  db_migrate(sqlite3 *h);
 
+/* ---- meta key/value accessors ---- */
+int  meta_get(sqlite3 *h, const char *key, char *out, size_t cap);
+int  meta_set(sqlite3 *h, const char *key, const char *val);
+
 /* ---- crawl frontier ---- */
 /* Insert a pending URL. Returns 1 if newly inserted, 0 if already known, -1 on error. */
 int  frontier_enqueue(ms_db_t *db, const char *url, int depth, double priority);

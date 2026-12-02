@@ -8,6 +8,21 @@ static const char *SQL_ROWS =
     "FROM link l JOIN page pg ON pg.link_id=l.id JOIN passage p ON p.page_id=pg.id "
     "ORDER BY l.id, p.ordinal";
 
+/* Append a collection filter (bound param) to a query that exposes page pg. */
+static void coll_filter(const char *coll, char *buf, size_t cap, const char *base) {
+    if (!coll || !coll[0]) { snprintf(buf, cap, "%s", base); return; }
+    snprintf(buf, cap,
+        "SELECT l.canonical_url, pg.title, pg.content_type, pg.bytes, p.ordinal, p.text "
+        "FROM link l JOIN page pg ON pg.link_id=l.id JOIN passage p ON p.page_id=pg.id "
+        "WHERE EXISTS (SELECT 1 FROM page_collection pc JOIN collection c ON c.id=pc.collection_id "
+        "  WHERE pc.page_id=pg.id AND c.name=?) "
+        "ORDER BY l.id, p.ordinal");
+}
+
+static void bind_coll(sqlite3_stmt *st, const char *coll) {
+    if (coll && coll[0]) sqlite3_bind_text(st, 1, coll, -1, SQLITE_STATIC);
+}
+
 static void csv_field(FILE *f, const char *s) {
     int quote = 0;
     for (const char *p = s ? s : ""; *p; p++) if (*p == ',' || *p == '"' || *p == '\n') { quote = 1; break; }
@@ -27,12 +42,14 @@ static void md_escape(FILE *f, const char *s) {
     }
 }
 
-int export_csv(sqlite3 *h, const char *file) {
+int export_csv_col(sqlite3 *h, const char *file, const char *coll) {
     FILE *f = fopen(file, "w");
     if (!f) return -1;
     fputs("url,title,content_type,bytes,ordinal,text\n", f);
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(h, SQL_ROWS, -1, &st, NULL) == SQLITE_OK) {
+    char sql[1024]; coll_filter(coll, sql, sizeof sql, SQL_ROWS);
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        bind_coll(st, coll);
         while (sqlite3_step(st) == SQLITE_ROW) {
             csv_field(f, (const char *)sqlite3_column_text(st, 0)); fputc(',', f);
             csv_field(f, (const char *)sqlite3_column_text(st, 1)); fputc(',', f);
@@ -48,12 +65,16 @@ int export_csv(sqlite3 *h, const char *file) {
     return 0;
 }
 
-int export_md(sqlite3 *h, const char *file) {
+int export_csv(sqlite3 *h, const char *file) { return export_csv_col(h, file, NULL); }
+
+int export_md_col(sqlite3 *h, const char *file, const char *coll) {
     FILE *f = fopen(file, "w");
     if (!f) return -1;
     fputs("# msearch corpus report\n\n", f);
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(h, SQL_ROWS, -1, &st, NULL) == SQLITE_OK) {
+    char sql[1024]; coll_filter(coll, sql, sizeof sql, SQL_ROWS);
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        bind_coll(st, coll);
         char *cur = NULL;
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *url = (const char *)sqlite3_column_text(st, 0);
@@ -74,6 +95,8 @@ int export_md(sqlite3 *h, const char *file) {
     fclose(f);
     return 0;
 }
+
+int export_md(sqlite3 *h, const char *file) { return export_md_col(h, file, NULL); }
 
 typedef struct { char **v; size_t n, cap; } strvec;
 
@@ -128,13 +151,23 @@ int export_graph(sqlite3 *h, const char *file) {
     return 0;
 }
 
-int export_bib(sqlite3 *h, const char *file) {
+int export_bib_col(sqlite3 *h, const char *file, const char *coll) {
     FILE *f = fopen(file, "w");
     if (!f) return -1;
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(h,
+    const char *base =
         "SELECT l.canonical_url, pg.title FROM link l JOIN page pg ON pg.link_id=l.id "
-        "GROUP BY l.id ORDER BY l.id", -1, &st, NULL) == SQLITE_OK) {
+        "GROUP BY l.id ORDER BY l.id";
+    char sql[1024];
+    if (coll && coll[0])
+        snprintf(sql, sizeof sql,
+            "SELECT l.canonical_url, pg.title FROM link l JOIN page pg ON pg.link_id=l.id "
+            "WHERE EXISTS (SELECT 1 FROM page_collection pc JOIN collection c ON c.id=pc.collection_id "
+            "  WHERE pc.page_id=pg.id AND c.name=?) GROUP BY l.id ORDER BY l.id");
+    else
+        snprintf(sql, sizeof sql, "%s", base);
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        bind_coll(st, coll);
         int n = 0;
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *url = (const char *)sqlite3_column_text(st, 0);
@@ -147,3 +180,5 @@ int export_bib(sqlite3 *h, const char *file) {
     fclose(f);
     return 0;
 }
+
+int export_bib(sqlite3 *h, const char *file) { return export_bib_col(h, file, NULL); }

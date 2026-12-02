@@ -13,6 +13,8 @@
 #include "queue.h"
 #include "crawl.h"
 #include "intensity.h"
+#include "collections.h"
+#include "tips.h"
 #include "ms_compat.h"
 #include "ms_log.h"
 #include <stdio.h>
@@ -37,7 +39,6 @@ static void restore(void) {
 }
 static void on_sig(int s) { (void)s; restore(); exit(0); }
 
-static const char *pc_c(void){ const char *t=getenv("MSEARCH_THEME"); if(t&&strcmp(t,"colorblind")==0) return "\033[34m"; if(t&&strcmp(t,"contrast")==0) return "\033[1;34m"; return "\033[36m"; }
 static const char *pc_b(const char *s){ static char t[64]; snprintf(t,sizeof t,"\033[1m%s\033[0m",s); return t; }
 
 static void jstr(const char *js, const char *k, char *o, size_t osz) {
@@ -69,26 +70,32 @@ static volatile int *g_cancel = 0;
 static int g_queries = 0, g_sources = 0, g_help = 0;
 static int is_offline(void) { return g_offline==1 || (g_offline==-1 && !net_online()); }
 
-static void draw(sbuf_t *s, int sel, int input_mode, const char *input) {
+static void draw(sbuf_t *s, int sel, int focus, const char *input, int scroll, const char *coll) {
     fputs("\033[H\033[2J", stdout);
-    printf("  \033[1;36m msearch \033[0m · local-first web research · ↑/↓ select · Enter run · q quit\n");
-    printf("  ─────────────────────────────────────────────\n");
-    if (input_mode) printf("  %s> %s\033[0m\n", pc_c(), input);
-    else if (g_help) {
-        printf("  Search · Add URL · Crawl · Stats · Graph · Export · Update · AI · Online/Offline · Quit\n");
-        printf("  ↑/↓ select · Enter run · ? help · q quit\n");
+    printf("  \033[1;36m msearch \033[0m \xc2\xb7 %s \xc2\xb7 %s\n",
+           coll ? coll : "default", is_offline() ? "Local Datasets" : "Digital World");
+    printf("  \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n");
+    /* persistent search bar */
+    printf("  %s\xe2\x9d\xaf%s %s\n", focus == 0 ? "\033[1;36m" : "\033[2m", focus == 0 ? "\033[0m" : "\033[0m", input);
+    if (focus == 1 || input[0] == 0) {
+        for (int i = 0; i < NMENU; i++)
+            printf("  %s %s\n", i == sel ? "\033[1;36m\xe2\x9d\xaf\033[0m" : " ", i == sel ? pc_b(MENU[i]) : MENU[i]);
+    } else {
+        printf("  \033[2mType to search \xc2\xb7 ':' for commands \xc2\xb7 '?' help\033[0m\n");
     }
-    else for (int i = 0; i < NMENU; i++)
-        printf("  %s %s\n", i==sel ? "\033[1;36m❯\033[0m" : " ", i==sel ? pc_b(MENU[i]) : MENU[i]);
-    printf("  ─────────────────────────────────────────────\n");
+    printf("  \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n");
     char *copy = strdup(s->buf ? s->buf : "");
     if (copy) {
-        char *save=NULL; char *lines[64]; int n=0;
-        for (char *ln=strtok_r(copy,"\n",&save); ln&&n<64; ln=strtok_r(NULL,"\n",&save)) lines[n++]=ln;
-        int start = n>16?n-16:0;
-        for (int i=start;i<n;i++) printf("%s\n", lines[i]);
+        char *save = NULL; char *lines[256]; int n = 0;
+        for (char *ln = strtok_r(copy, "\n", &save); ln && n < 256; ln = strtok_r(NULL, "\n", &save)) lines[n++] = ln;
+        int avail = 14, maxoff = n > avail ? n - avail : 0;
+        if (scroll > maxoff) scroll = maxoff;
+        if (scroll < 0) scroll = 0;
+        for (int i = scroll; i < n && i < scroll + avail; i++) printf("%s\n", lines[i]);
         free(copy);
     }
+    printf("  \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n");
+    printf("  \033[2mTab focus \xc2\xb7 \xe2\x86\x91/\xe2\x86\x93 scroll \xc2\xb7 Enter run \xc2\xb7 ':' commands \xc2\xb7 q quit\033[0m\n");
     fflush(stdout);
 }
 
@@ -175,6 +182,25 @@ static void run_capture(int which, sqlite3 *h, sbuf_t *s) {
     free(buf);
 }
 
+static void run_palette(ms_db_t *db, search_provider_t *provider, const char *line, sbuf_t *s) {
+    char buf[1024]; snprintf(buf, sizeof buf, "%s", line);
+    char *sp = NULL; char *cmd = strtok_r(buf, " ", &sp);
+    if (!cmd) return;
+    char *arg = strtok_r(NULL, "", &sp);
+    while (arg && *arg == ' ') arg++;
+    char msg[1200];
+    if (!strcmp(cmd, "add") && arg) { char *av[] = {"msearch","add",arg,NULL}; msearch_run(av, msg, sizeof msg); sb_add(s, msg); }
+    else if (!strcmp(cmd, "crawl") && arg) { crawl_site(arg, 4, 500, "default", 0, 0, g_cancel); sb_addf(s, "crawled %s", arg); }
+    else if (!strcmp(cmd, "stats")) run_capture(0, db_handle(db), s);
+    else if (!strcmp(cmd, "graph")) run_capture(1, db_handle(db), s);
+    else if (!strcmp(cmd, "export") && arg) { int rc = export_md(db_handle(db), arg); sb_addf(s, rc==0?"exported %s":"export failed", arg); }
+    else if (!strcmp(cmd, "learn")) { char *b=NULL; size_t z=0; FILE *ms=open_memstream(&b,&z); if(ms){ tips_lesson(arg, ms); fclose(ms); sb_add(s, b?b:""); free(b);} }
+    else if (!strcmp(cmd, "collections")) { char *b=NULL; size_t z=0; FILE *ms=open_memstream(&b,&z); if(ms){ collections_list(db_handle(db), ms); fclose(ms); sb_add(s, b?b:""); free(b);} }
+    else if (!strcmp(cmd, "help")) sb_add(s, "commands: add <url> \xc2\xb7 crawl <url> \xc2\xb7 stats \xc2\xb7 graph \xc2\xb7 export <file> \xc2\xb7 learn [topic] \xc2\xb7 collections \xc2\xb7 quit");
+    else sb_addf(s, "unknown command: %s", cmd);
+    (void)provider;
+}
+
 int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
     if (!isatty(0) || !isatty(1)) return -1;
     if (tcgetattr(0,&g_saved)!=0) return -1;
@@ -184,53 +210,42 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
 
     g_cancel = cancel;
     sqlite3 *h = db_handle(db);
-    (void)provider;
 
     sbuf_t results = {0};
-    int sel = 0, input_mode = 0;
-    char input[4096]; size_t ilen = 0;
-    draw(&results, sel, 0, input);
+    int sel = 0, focus = 0, scroll = 0;
+    char input[4096]; size_t ilen = 0; input[0] = 0;
+    char coll[256]; collection_current(h, coll, sizeof coll);
+
+    char fr[64];
+    if (meta_get(h, "first_run", fr, sizeof fr) != 0) {
+        sb_add(&results, "Welcome to Meta Seer \xe2\x80\x94 type a question and press Enter.");
+        sb_add(&results, "  ':' commands \xc2\xb7 Tab focus \xc2\xb7 ? help \xc2\xb7 q quit");
+        meta_set(h, "first_run", "1");
+    }
+    draw(&results, sel, focus, input, scroll, coll);
 
     for (;;) {
         char ch;
         if (read(0,&ch,1) <= 0) break;
         if (ch == 3) break;
-        if (ch == 4 && ilen == 0 && !input_mode) break;
-        if (input_mode) {
-            if (ch == 27) { input_mode=0; ilen=0; input[0]=0; draw(&results,sel,0,input); continue; }
-            if (ch=='\n'||ch=='\r') {
-                input[ilen]=0;
-                if (ilen>0) {
-                    if (sel==0) run_query(db,provider,input,&results);
-                    else if (sel==1) { char msg[1200]; char *av[]={"msearch","add",input,NULL}; msearch_run(av,msg,sizeof msg); sb_add(&results,msg); }
-                    else if (sel==2) { char msg[1200]; crawl_site(input, 4, 500, "default", 0, 0, g_cancel); snprintf(msg,sizeof msg,"crawled %s", input); sb_add(&results,msg); }
-                    else if (sel==7) { char msg[1200]; int rc=ollama_pull(input,msg,sizeof msg); sb_addf(&results, rc==0?"pulled %s":"pull failed: %s", input, msg); }
-                }
-                ilen=0; input[0]=0; input_mode=0; draw(&results,sel,0,input); continue;
-            }
-            if (ch==127||ch==8) { if(ilen>0)input[--ilen]=0; draw(&results,sel,1,input); continue; }
-            if (ch>=32 && ilen+1<sizeof input){ input[ilen++]=ch; input[ilen]=0; draw(&results,sel,1,input); }
-            continue;
+        if (ch == 4 && ilen == 0) break;
+        if (ch=='\n'||ch=='\r') {
+            input[ilen]=0;
+            if (input[0]==':' && ilen>1) run_palette(db, provider, input+1, &results);
+            else if (input[0]) run_query(db, provider, input, &results);
+            ilen=0; input[0]=0; scroll=0; draw(&results,sel,focus,input,scroll,coll); continue;
         }
-        if (ch=='q') break;
-        if (ch=='?') { g_help = !g_help; draw(&results,sel,0,input); continue; }
+        if (ch==127||ch==8) { if(ilen>0)input[--ilen]=0; draw(&results,sel,focus,input,scroll,coll); continue; }
+        if (ch=='\t') { focus = focus?0:1; draw(&results,sel,focus,input,scroll,coll); continue; }
+        if (ch=='?') { g_help = !g_help; draw(&results,sel,focus,input,scroll,coll); continue; }
+        if (ch=='q' && ilen==0 && focus==0) break;
         if (ch==27) {
             char b1,b2; if (read(0,&b1,1)<=0) break; if (read(0,&b2,1)<=0) break;
-            if (b1=='['&&b2=='A'){ sel=(sel+NMENU-1)%NMENU; draw(&results,sel,0,input); }
-            else if (b1=='['&&b2=='B'){ sel=(sel+1)%NMENU; draw(&results,sel,0,input); }
+            if (b1=='['&&b2=='A'){ if(focus==1) sel=(sel+NMENU-1)%NMENU; else scroll--; draw(&results,sel,focus,input,scroll,coll); }
+            else if (b1=='['&&b2=='B'){ if(focus==1) sel=(sel+1)%NMENU; else scroll++; draw(&results,sel,focus,input,scroll,coll); }
             continue;
         }
-        if (ch=='\n'||ch=='\r') {
-            if (sel==0||sel==1||sel==2) { input_mode=1; ilen=0; input[0]=0; draw(&results,sel,1,input); }
-            else if (sel==3) { run_capture(0,h,&results); draw(&results,sel,0,input); }
-            else if (sel==4) { run_capture(1,h,&results); draw(&results,sel,0,input); }
-            else if (sel==5) { int rc=export_md(h,"report.md"); sb_addf(&results, rc==0?"exported report.md":"export failed"); draw(&results,sel,0,input); }
-            else if (sel==6) { char out[1024]; const char *src=getenv("MSEARCH_SRC"); char home[1024]; if(!src||!src[0]){ const char *h=getenv("HOME"); snprintf(home,sizeof home,"%s/msearch",h?h:"."); src=home; } msearch_update(src,out,sizeof out); sb_add(&results,out); draw(&results,sel,0,input); }
-            else if (sel==7) { char out[1024]; if(ollama_available()){ input_mode=1; ilen=0; input[0]=0; sb_add(&results,"Ollama detected. Type a model to pull (e.g. llama3.2):"); draw(&results,sel,1,input);} else { snprintf(out,sizeof out,"Ollama not found. Install: pkg install ollama"); sb_add(&results,out); draw(&results,sel,0,input);} }
-            else if (sel==8) { g_offline = (g_offline==1)?0:1; char l[128]; snprintf(l,sizeof l,"Mode: %s", g_offline?"OFFLINE (Local Datasets)":"ONLINE (Digital World, auto-detect)"); sb_add(&results,l); draw(&results,sel,0,input); }
-            else break;
-            continue;
-        }
+        if (ch>=32 && ilen+1<sizeof input){ input[ilen++]=ch; input[ilen]=0; scroll=0; draw(&results,sel,focus,input,scroll,coll); }
     }
     report_write("session", g_queries, g_sources, g_offline?"local-datasets":"digital-world", "");
     free(results.buf);

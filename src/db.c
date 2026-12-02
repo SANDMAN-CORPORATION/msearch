@@ -525,6 +525,37 @@ static int col_exists(sqlite3 *h, const char *table, const char *col) {
     return found;
 }
 
+/* ---- meta key/value accessors ---- */
+int meta_get(sqlite3 *h, const char *key, char *out, size_t cap) {
+    if (!h || !key || !out || cap == 0) return -1;
+    out[0] = 0;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(h, "SELECT value FROM meta WHERE key=?", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const char *v = (const char *)sqlite3_column_text(st, 0);
+        if (v) { snprintf(out, cap, "%s", v); rc = 0; }
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+int meta_set(sqlite3 *h, const char *key, const char *val) {
+    if (!h || !key) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(h,
+        "INSERT INTO meta(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, val ? val : "", -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
 int db_migrate(sqlite3 *h) {
     if (!h) return -1;
     if (exec(h, "BEGIN IMMEDIATE;") != 0) return -1;
@@ -563,6 +594,27 @@ int db_migrate(sqlite3 *h) {
         exec(h, "ROLLBACK;");
         return -1;
     }
+    /* v7: named collections (many-to-many labels). */
+    if (exec(h,
+        "CREATE TABLE IF NOT EXISTS collection("
+        " id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,"
+        " created_at INTEGER NOT NULL);") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS page_collection("
+        " page_id INTEGER NOT NULL, collection_id INTEGER NOT NULL,"
+        " PRIMARY KEY (page_id, collection_id));") != 0) {
+        exec(h, "ROLLBACK;");
+        return -1;
+    }
+    exec(h, "CREATE INDEX IF NOT EXISTS idx_pc_coll ON page_collection(collection_id);");
+    exec(h, "INSERT OR IGNORE INTO meta(key,value) VALUES('active_collection','default');");
+    exec(h, "INSERT OR IGNORE INTO collection(name,created_at) "
+            "SELECT 'default', CAST(strftime('%s','now') AS INTEGER) "
+            "WHERE NOT EXISTS (SELECT 1 FROM collection WHERE name='default');");
+    /* Backfill existing pages into 'default' only when no labels exist yet. */
+    exec(h, "INSERT OR IGNORE INTO page_collection(page_id,collection_id) "
+            "SELECT p.id, c.id FROM page p, collection c "
+            "WHERE c.name='default' AND NOT EXISTS (SELECT 1 FROM page_collection);");
     if (!col_exists(h, "page", "raw_body"))
         exec(h, "ALTER TABLE page ADD COLUMN raw_body BLOB;");
     if (!col_exists(h, "page", "parse_status"))
@@ -571,7 +623,7 @@ int db_migrate(sqlite3 *h) {
         exec(h, "ALTER TABLE page ADD COLUMN parse_note TEXT;");
     if (!col_exists(h, "source", "path_key"))
         exec(h, "ALTER TABLE source ADD COLUMN path_key TEXT;");
-    exec(h, "UPDATE meta SET value='6' WHERE key='schema_version';");
+    exec(h, "UPDATE meta SET value='7' WHERE key='schema_version';");
     if (exec(h, "COMMIT;") != 0) { exec(h, "ROLLBACK;"); return -1; }
     return 0;
 }
