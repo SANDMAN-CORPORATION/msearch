@@ -107,7 +107,7 @@ int guide_run(const char *mem_path, int assume_yes) {
     ms_config_t c;
     int existed = config_load(&c);
     printf("\n  msearch setup%s\n", existed ? " (config found)" : "");
-    printf("  msearch is a crawler-first research engine. Search runs over your\n");
+    printf("  Meta Seer is a crawler-first research engine. Search runs over your\n");
     printf("  local corpus; the crawler builds it. Third-party search is optional.\n\n");
 
     if (assume_yes || !isatty(0)) {

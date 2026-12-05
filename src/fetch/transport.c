@@ -9,6 +9,21 @@
 
 typedef struct { unsigned char *data; size_t len; size_t cap; size_t max; int overflow; } buf_t;
 
+typedef struct { char etag[256]; char last_modified[64]; } hdr_t;
+
+static size_t header_cb(char *buffer, size_t size, size_t nitems, void *userdata) {
+    size_t n = size * nitems;
+    hdr_t *h = (hdr_t *)userdata;
+    if (n > 5 && strncasecmp(buffer, "ETag:", 5) == 0) {
+        const char *v = buffer + 5; while (*v == ' ') v++;
+        size_t j = 0; while (v[j] && v[j] != '\r' && v[j] != '\n' && j + 1 < sizeof h->etag) { h->etag[j] = v[j]; j++; } h->etag[j] = 0;
+    } else if (n > 14 && strncasecmp(buffer, "Last-Modified:", 14) == 0) {
+        const char *v = buffer + 14; while (*v == ' ') v++;
+        size_t j = 0; while (v[j] && v[j] != '\r' && v[j] != '\n' && j + 1 < sizeof h->last_modified) { h->last_modified[j] = v[j]; j++; } h->last_modified[j] = 0;
+    }
+    return n;
+}
+
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
     buf_t *b = ud;
     size_t n = size * nmemb;
@@ -47,7 +62,8 @@ static char *normalize_media_type(const char *ct) {
 static int do_fetch(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
               volatile int *cancel, char *err, size_t errsz,
-              long range_start, long range_end) {
+              long range_start, long range_end,
+              const char *etag_in, const char *lm_in) {
     memset(out, 0, sizeof *out);
     if (max_bytes == 0) max_bytes = 4u * 1024u * 1024u;
 
@@ -112,6 +128,9 @@ static int do_fetch(const char *url, fetch_result_t *out,
     }
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
+    hdr_t hdr; memset(&hdr, 0, sizeof hdr);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hdr);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "msearch/0.1");
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "gzip, deflate, br");
     curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, timeout_ms > 0 ? timeout_ms : 15000);
@@ -127,6 +146,8 @@ static int do_fetch(const char *url, fetch_result_t *out,
     /* Pin the connection to the validated address via a resolve slist. */
     struct curl_slist *sl = NULL;
     sl = curl_slist_append(sl, resolve);
+    if (etag_in && etag_in[0]) { char h[300]; snprintf(h, sizeof h, "If-None-Match: %s", etag_in); sl = curl_slist_append(sl, h); }
+    if (lm_in && lm_in[0]) { char h[300]; snprintf(h, sizeof h, "If-Modified-Since: %s", lm_in); sl = curl_slist_append(sl, h); }
     curl_easy_setopt(c, CURLOPT_RESOLVE, sl);
 
     CURLcode rc = curl_easy_perform(c);
@@ -141,6 +162,16 @@ static int do_fetch(const char *url, fetch_result_t *out,
 
     if (rc != CURLE_OK) { free(b.data); snprintf(err, errsz, "fetch failed: %s", curl_easy_strerror(rc)); return -1; }
     if (cancel && *cancel) { free(b.data); snprintf(err, errsz, "cancelled"); return -1; }
+
+    /* 304 Not Modified: fresh copy, no body. */
+    if (status == 304) {
+        free(b.data);
+        out->final_url = strdup(url);
+        out->status_code = 304;
+        out->etag = strdup(hdr.etag);
+        out->last_modified = strdup(hdr.last_modified);
+        return 0;
+    }
 
     /* Post-fetch: reject cross-host redirect (M2 same-host policy). */
     if (eff && eff[0]) {
@@ -175,13 +206,15 @@ static int do_fetch(const char *url, fetch_result_t *out,
     out->body_len = b.len;
     char hash[17]; fnv1a_hex(b.data, b.len, hash);
     out->content_hash = strdup(hash);
+    out->etag = strdup(hdr.etag);
+    out->last_modified = strdup(hdr.last_modified);
     return 0;
 }
 
 void fetch_result_free(fetch_result_t *r) {
     if (!r) return;
     free(r->final_url); free(r->title); free(r->content_type);
-    free(r->body); free(r->content_hash);
+    free(r->body); free(r->content_hash); free(r->etag); free(r->last_modified);
     memset(r, 0, sizeof *r);
 }
 
@@ -199,14 +232,14 @@ static fetch_range_fn_t g_fetch_range = fetch_url_range_curl;
 static int fetch_url_curl(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
               volatile int *cancel, char *err, size_t errsz) {
-    return do_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz, -1, -1);
+    return do_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz, -1, -1, NULL, NULL);
 }
 
 static int fetch_url_range_curl(const char *url, fetch_result_t *out,
               long range_start, long range_end, long timeout_ms, size_t max_bytes,
               volatile int *cancel, char *err, size_t errsz) {
     return do_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz,
-                    range_start, range_end);
+                    range_start, range_end, NULL, NULL);
 }
 
 int fetch_url(const char *url, fetch_result_t *out,
@@ -227,4 +260,22 @@ int fetch_url_range(const char *url, fetch_result_t *out,
 
 void fetch_range_set_ops(fetch_range_fn_t fn) {
     g_fetch_range = fn ? fn : fetch_url_range_curl;
+}
+
+static int fetch_cond_curl(const char *url, const char *etag, const char *lm,
+                           fetch_result_t *out, long timeout_ms, size_t max_bytes,
+                           volatile int *cancel, char *err, size_t errsz) {
+    return do_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz, -1, -1, etag, lm);
+}
+static fetch_cond_fn_t g_fetch_cond = fetch_cond_curl;
+
+int fetch_url_cond(const char *url, const char *etag, const char *last_modified,
+                   fetch_result_t *out, long timeout_ms, size_t max_bytes,
+                   volatile int *cancel, char *err, size_t errsz) {
+    return g_fetch_cond(url, etag, last_modified, out, timeout_ms, max_bytes,
+                        cancel, err, errsz);
+}
+
+void fetch_cond_set_ops(fetch_cond_fn_t fn) {
+    g_fetch_cond = fn ? fn : fetch_cond_curl;
 }

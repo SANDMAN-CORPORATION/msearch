@@ -1,4 +1,4 @@
-# Data Science with msearch
+# Data Science with Meta Seer
 
 msearch builds a persistent local corpus (`~/.msearch/memory.db`) that is also a
 dataset for analysis and visualization.
@@ -28,10 +28,38 @@ Then query with DuckDB/pandas/Polars, or point a BI tool at the parquet.
 
 ```sh
 msearch stats              # overview: counts, top hosts (bar), passages/page (sparkline)
+msearch profile            # dataset profile: content-type, host concentration,
+                           #   crawl timeline, near-duplicate clusters, top terms
 msearch query "wasi"       # deterministic FTS over passages + sources
 msearch graph              # near-duplicate clusters (SimHash, hamming<=3)
 msearch export graph corpus.graphml  # real crawl graph (src->dst edges)
 ```
+
+## Collections (datasets)
+
+Collections are named, many-to-many labels over pages. Scope analysis to one:
+
+```sh
+msearch collections new research
+msearch collections use research
+msearch stats research          # per-collection overview
+msearch profile research        # per-collection profile
+msearch export csv research.csv research
+```
+
+## Bulk ingest & connectors (build a corpus)
+
+```sh
+msearch ingest wiki "WASI"                    # Wikipedia article
+msearch ingest cc "example.com/*" --limit 50  # Common Crawl (needs zlib)
+msearch ds arxiv "wasi" --max 20              # arXiv metadata
+msearch ds data.gov "climate" --max 20        # data.gov (CKAN) metadata
+msearch ds oai <base-url> --set <set>         # OAI-PMH records
+msearch ds github <owner/repo>                # GitHub raw file
+```
+
+All feed the same corpus and tag provenance in `source_registry.via`, so you can
+filter/segment by source in DuckDB/pandas.
 
 ## Visualization
 

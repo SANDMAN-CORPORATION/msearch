@@ -6,6 +6,19 @@
 **Version:** 1.0  
 **Date:** 29 November 2026
 
+> **Implementation status (2026-12).** This set is the frozen *planning baseline*. The
+> shipped implementation has since evolved; where they differ, the current behavior is
+> documented in the top-level docs (README, `docs/USER_GUIDE.md`, `docs/HTTP_API.md`,
+> `docs/DATA_SCIENCE.md`). Key deltas vs. this baseline:
+> - **Crawler-first auto-pipeline** (seed → frontier → fetch → own FTS index → query);
+>   a URL crawls itself and topic queries auto-seed on an empty corpus.
+> - **Single real query** per search — the multiple deterministic perspectives
+>   (base/definition/implementation/research) were removed as noise.
+> - **Named collections** (schema v7), `msearch profile`, bulk `ingest`, and `ds`
+>   connectors were added.
+> - The `no such table: page` query-path defect was fixed (native search now
+>   schema-qualifies the ATTACHed corpus and scopes by active collection).
+
 ## Purpose
 
 This package is the canonical planning baseline for MSEARCH. It defines what the system is, why it exists, how it behaves, its architecture, data model, security boundaries, workflows, milestones, and acceptance criteria. It does not assume an existing repository, codebase, database, provider account, or deployment.

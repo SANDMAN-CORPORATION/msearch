@@ -10,6 +10,8 @@ typedef struct {
     unsigned char *body;  /* decompressed body bytes */
     size_t body_len;
     char *content_hash;   /* FNV-1a hex of raw body */
+    char *etag;           /* response ETag (nullable) */
+    char *last_modified;  /* response Last-Modified (nullable) */
 } fetch_result_t;
 
 /* Fetch one http(s) URL under SSRF + size + time policy.
@@ -17,6 +19,18 @@ typedef struct {
 int fetch_url(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
               volatile int *cancel, char *err, size_t errsz);
+
+/* Conditional GET: sends If-None-Match / If-Modified-Since when etag/last_modified
+   are non-empty. On a 304 the result has status_code 304 and an empty body (return 0).
+   Captures the response ETag / Last-Modified into out. */
+int fetch_url_cond(const char *url, const char *etag, const char *last_modified,
+                   fetch_result_t *out, long timeout_ms, size_t max_bytes,
+                   volatile int *cancel, char *err, size_t errsz);
+
+typedef int (*fetch_cond_fn_t)(const char *url, const char *etag, const char *last_modified,
+                               fetch_result_t *out, long timeout_ms, size_t max_bytes,
+                               volatile int *cancel, char *err, size_t errsz);
+void fetch_cond_set_ops(fetch_cond_fn_t fn);
 
 /* Test seam: install a fake fetcher (NULL restores the libcurl default).
    Used by tests to exercise the crawler without network access. */

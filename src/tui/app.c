@@ -73,7 +73,7 @@ static int is_offline(void) { return g_offline==1 || (g_offline==-1 && !net_onli
 static void draw(sbuf_t *s, int sel, int focus, const char *input, int scroll, const char *coll) {
     fputs("\033[H\033[2J", stdout);
     printf("  \033[1;36m msearch \033[0m \xc2\xb7 %s \xc2\xb7 %s\n",
-           coll ? coll : "default", is_offline() ? "Local Datasets" : "Digital World");
+           coll ? coll : "default", is_offline() ? "Local Datasets" : "web scenarios");
     printf("  \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n");
     /* persistent search bar */
     printf("  %s\xe2\x9d\xaf%s %s\n", focus == 0 ? "\033[1;36m" : "\033[2m", focus == 0 ? "\033[0m" : "\033[0m", input);
@@ -151,7 +151,7 @@ static void run_query(ms_db_t *db, search_provider_t *provider, const char *text
     agent_run(a,&ar,tui_emit,s);
     agent_destroy(a);
     if (np) np->close(np);
-    /* Fallback: if the Digital World returned nothing, try Local Datasets. */
+    /* Fallback: if the web scenarios returned nothing, try Local Datasets. */
     if (!is_offline() && s->len == 0) {
         search_provider_t *np2 = search_provider_create("native", db);
         if (np2) {

@@ -1,4 +1,4 @@
-# msearch HTTP API
+# Meta Seer HTTP API
 
 msearch exposes a local HTTP server that speaks the same NDJSON protocol as the CLI.
 
@@ -24,11 +24,14 @@ GET /search?q=<url-encoded query>&mode=<rank|investigate|research>
 
 ```json
 {"protocol":"msearch/0.1","type":"event","event":"started","data":{}}
-{"protocol":"msearch/0.1","type":"event","event":"query_planned","data":{"perspective":"base","query":"wasi component model"}}
+{"protocol":"msearch/0.1","type":"event","event":"query_planned","data":{"perspective":"query","query":"wasi component model"}}
 {"protocol":"msearch/0.1","type":"event","event":"search_started","data":{}}
 {"protocol":"msearch/0.1","type":"event","event":"result_ranked","data":{"url":"...","title":"...","rank_score":0.82}}
-{"protocol":"msearch/0.1","type":"event","event":"completed","data":{"status":"ranked","mode":"rank","queries":4,"results":12,"sources":8}}
+{"protocol":"msearch/0.1","type":"event","event":"completed","data":{"status":"ranked","mode":"rank","queries":1,"results":12,"sources":8}}
 ```
+
+A single real query is planned per request (the legacy
+base/definition/implementation/research perspectives were removed).
 
 ### Event types
 

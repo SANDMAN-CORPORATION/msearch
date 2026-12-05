@@ -623,7 +623,26 @@ int db_migrate(sqlite3 *h) {
         exec(h, "ALTER TABLE page ADD COLUMN parse_note TEXT;");
     if (!col_exists(h, "source", "path_key"))
         exec(h, "ALTER TABLE source ADD COLUMN path_key TEXT;");
-    exec(h, "UPDATE meta SET value='7' WHERE key='schema_version';");
+    /* v8: compact storage + dedup sketches + freshness. */
+    if (!col_exists(h, "page", "etag"))
+        exec(h, "ALTER TABLE page ADD COLUMN etag TEXT;");
+    if (!col_exists(h, "page", "last_modified"))
+        exec(h, "ALTER TABLE page ADD COLUMN last_modified TEXT;");
+    if (!col_exists(h, "page", "simhash"))
+        exec(h, "ALTER TABLE page ADD COLUMN simhash TEXT;");
+    if (!col_exists(h, "page", "minhash"))
+        exec(h, "ALTER TABLE page ADD COLUMN minhash BLOB;");
+    if (!col_exists(h, "frontier", "next_crawl_at"))
+        exec(h, "ALTER TABLE frontier ADD COLUMN next_crawl_at INTEGER NOT NULL DEFAULT 0;");
+    if (exec(h,
+        "CREATE TABLE IF NOT EXISTS minhash_band("
+        " band INTEGER NOT NULL, bucket INTEGER NOT NULL, page_id INTEGER NOT NULL,"
+        " PRIMARY KEY (band, bucket, page_id));") != 0 ||
+        exec(h, "CREATE INDEX IF NOT EXISTS idx_mh_band ON minhash_band(band, bucket);") != 0) {
+        exec(h, "ROLLBACK;");
+        return -1;
+    }
+    exec(h, "UPDATE meta SET value='8' WHERE key='schema_version';");
     if (exec(h, "COMMIT;") != 0) { exec(h, "ROLLBACK;"); return -1; }
     return 0;
 }
@@ -706,7 +725,37 @@ int frontier_reset_active(ms_db_t *db) {
     sqlite3_bind_int64(st, 1, now);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
-    return rc == SQLITE_DONE ? sqlite3_changes(db->h) : -1;
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h);
+}
+
+int frontier_set_next_crawl(ms_db_t *db, const char *url, long long next_at) {
+    if (!db || !url) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE frontier SET next_crawl_at=?1, updated_at=?2 WHERE url=?3",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, next_at);
+    sqlite3_bind_int64(st, 2, (long long)time(NULL));
+    sqlite3_bind_text(st, 3, url, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int frontier_enqueue_due(ms_db_t *db) {
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE frontier SET state=0, updated_at=?1 "
+        "WHERE state=2 AND next_crawl_at>0 AND next_crawl_at<=?1",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, now);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h);
 }
 
 int frontier_count_state(ms_db_t *db, int state) {

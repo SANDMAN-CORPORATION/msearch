@@ -27,4 +27,8 @@ void extract_result_free(extract_result_t *r);
 /* Extract up to max href values from HTML. Returns count. */
 int extract_links(const char *html, char out[][1024], int max);
 
+/* Classify a normalized media type.
+   Returns: 0=html, 1=json, 2=other, 3=xml, 4=csv/tsv, 5=text, 6=pdf, 7=binary. */
+int extract_classify(const char *media_type);
+
 #endif

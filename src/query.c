@@ -95,24 +95,16 @@ int query_plan_build(const char *input, size_t input_len,
         orig[ol] = 0;
     }
 
-    static const struct { const char *sfx; const char *name; } P[4] = {
-        { "",               "base"           },
-        { " definition",    "definition"     },
-        { " implementation","implementation" },
-        { " research",      "research"       },
-    };
-
-    size_t n = 4;
+    /* Single real query: the original (lowercased, whitespace-collapsed) text,
+       stopwords kept. The old base/definition/implementation/research
+       perspectives were synthetic noise, not a real classification. */
+    size_t n = 1;
     if (max_queries < n) n = max_queries;
     out->items = calloc(n, sizeof(*out->items));
     if (!out->items) { free(buf); return -1; }
-    for (size_t i = 0; i < n; i++) {
-        char q[600];
-        const char *stem = (i == 0 && orig[0]) ? orig : base;
-        snprintf(q, sizeof q, "%s%s", stem, P[i].sfx);
-        out->items[i].text = strdup(q);
-        out->items[i].perspective = strdup(P[i].name);
-    }
+    const char *stem = orig[0] ? orig : base;
+    out->items[0].text = strdup(stem);
+    out->items[0].perspective = strdup("query");
     out->count = n;
     free(buf);
     return 0;

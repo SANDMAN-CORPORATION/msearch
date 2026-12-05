@@ -84,7 +84,11 @@ int  frontier_set_state(ms_db_t *db, const char *url, int state, const char *err
 /* Reset stale active -> pending (run on startup). Returns rows changed. */
 int  frontier_reset_active(ms_db_t *db);
 /* Count URLs in a given state. */
-int  frontier_count_state(ms_db_t *db, int state);
+int frontier_count_state(ms_db_t *db, int state);
+/* Set the next crawl time (epoch seconds) for a URL (freshness scheduling). */
+int frontier_set_next_crawl(ms_db_t *db, const char *url, long long next_at);
+/* Re-enqueue done URLs whose next_crawl_at is due (freshness scheduler). Returns count. */
+int frontier_enqueue_due(ms_db_t *db);
 
 /* ---- per-host politeness state ---- */
 int  host_state_get(ms_db_t *db, const char *host, int *delay_ms,

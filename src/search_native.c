@@ -10,6 +10,21 @@
 
 typedef struct { ms_db_t *db; } native_ctx_t;
 
+/* Return "mem." when the persistent corpus is ATTACHed, else "". The query
+   path opens an in-memory session DB and ATTACHes the corpus as "mem", so all
+   corpus tables must be schema-qualified or SQLite resolves them against the
+   empty session DB ("no such table: page"). */
+static const char *sp(sqlite3 *h) {
+    static char buf[8];
+    buf[0] = 0;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(h, "SELECT 1 FROM mem.link LIMIT 1", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) snprintf(buf, sizeof buf, "mem.");
+        sqlite3_finalize(st);
+    }
+    return buf;
+}
+
 static void set_err(search_provider_t *p, const char *code,
                     const char *msg, int retryable) {
     p->err_component = "search";
@@ -69,20 +84,41 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
                          req->exclude_hosts_count > 0);
     int fetch_limit = filter_active ? 1000 : 100;
 
-    const char *sql =
+    const char *pre = sp(h);
+    /* Active collection (meta.active_collection); default "default". */
+    char coll[256] = "default";
+    {
+        char msql[128];
+        snprintf(msql, sizeof msql, "SELECT value FROM %smeta WHERE key='active_collection'", pre);
+        sqlite3_stmt *cst = NULL;
+        if (sqlite3_prepare_v2(h, msql, -1, &cst, NULL) == SQLITE_OK) {
+            if (sqlite3_step(cst) == SQLITE_ROW && sqlite3_column_text(cst, 0))
+                snprintf(coll, sizeof coll, "%s", (const char *)sqlite3_column_text(cst, 0));
+            sqlite3_finalize(cst);
+        }
+    }
+    char sql[2048];
+    /* FTS5 quirk: the table may be schema-qualified in FROM, but MATCH and
+       bm25() must use the bare (unqualified) FTS table name.
+       Collection scoping: only pages labeled in the active collection. */
+    snprintf(sql, sizeof sql,
         "WITH cand AS ("
-        "  SELECT rowid AS rid FROM passage_fts "
+        "  SELECT rowid AS rid FROM %spassage_fts "
         "  WHERE passage_fts MATCH ? "
         "  ORDER BY bm25(passage_fts) ASC, rowid ASC "
         "  LIMIT ?"
         ") "
         "SELECT c.rid, p.id, pg.id, p.text, pg.final_url, pg.title, d.host "
         "FROM cand c "
-        "JOIN passage p ON p.id = c.rid "
-        "JOIN page pg ON pg.id = p.page_id "
-        "JOIN link l ON l.id = pg.link_id "
-        "JOIN source s ON s.id = l.source_id "
-        "JOIN domain d ON d.id = s.domain_id";
+        "JOIN %spassage p ON p.id = c.rid "
+        "JOIN %spage pg ON pg.id = p.page_id "
+        "JOIN %slink l ON l.id = pg.link_id "
+        "JOIN %ssource s ON s.id = l.source_id "
+        "JOIN %sdomain d ON d.id = s.domain_id "
+        "WHERE EXISTS (SELECT 1 FROM %spage_collection pc "
+        "  JOIN %scollection c2 ON c2.id = pc.collection_id "
+        "  WHERE pc.page_id = pg.id AND c2.name = ?)",
+        pre, pre, pre, pre, pre, pre, pre, pre);
 
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) != SQLITE_OK) {
@@ -91,6 +127,7 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
     }
     sqlite3_bind_text(st, 1, match, -1, SQLITE_STATIC);
     sqlite3_bind_int(st, 2, fetch_limit);
+    sqlite3_bind_text(st, 3, coll, -1, SQLITE_STATIC);
 
     int rank = 0;
     int rc = 0;

@@ -3,6 +3,41 @@
 All notable changes to msearch are documented here. This project adheres to
 semantic versioning (pre-1.0: minor = feature, patch = fix).
 
+## [Unreleased]
+
+### Added
+- **Compact storage + layered dedup** (schema v8): per-record gzip of raw bodies
+  (text pages keep passages only), exact-hash + SimHash near-duplicate gate +
+  MinHash-LSH + per-host/per-collection boilerplate stripping; `msearch compact`
+  re-gzips/dedupes an existing corpus; optional remote-embedding semantic dedup
+  (opt-in, `MSEARCH_EMBED_URL`/`KEY`/`MODEL`).
+- **Search-engine freshness**: adaptive recrawl intervals (`frontier.next_crawl_at`),
+  conditional GET (ETag/If-Modified-Since → 304), sitemap `lastmod` hints, and
+  surface-mode depth cap for mega-hosts.
+- **Crawler-first auto-pipeline**: `msearch <url>` crawls (fetch + follow links);
+  `msearch add` auto-enqueues same-host links; a background worker drains the
+  frontier; a topic query on an empty corpus auto-seeds (bounded inline + background)
+  from a starter list (`share/msearch/seeds.txt`, `MSEARCH_SEEDS`, `~/.msearch/seeds.txt`).
+- **Named collections** (schema v7): `msearch collections list|new|use|rename|rm|label`;
+  collection-scoped `search` / `stats` / `profile` / `export` (`MSEARCH_COLLECTION`).
+- **`msearch profile [collection]`**: deterministic dataset profile — content-type,
+  host concentration, crawl timeline, near-duplicate clusters, top terms (no AI).
+- **Bulk ingest**: `msearch ingest cc <pattern>` (Common Crawl, needs zlib) and
+  `msearch ingest wiki <title>`; provenance via `source_registry.via`.
+- **DS connectors**: `msearch ds arxiv|data.gov|oai|github` — keyless metadata pages.
+- **Type-first TUI** (persistent search bar, `:` command palette, scroll viewport) and
+  TTY-aware CLI output (`--plain`, `--no-color`, `--border`, `NO_COLOR`).
+- **Guidance**: `msearch learn collect|search|organize|export` + just-in-time tips.
+
+### Fixed
+- **`no such table: page`** on the query path: native search now schema-qualifies the
+  ATTACHed corpus (`mem.`) and scopes results by the active collection.
+- `msearch <url>` no longer searches for the URL string — it fetches/crawls it.
+
+### Changed
+- Dropped the `base`/`definition`/`implementation`/`research` query perspectives;
+  a single real query is planned per search.
+
 ## [0.1.0] — 2026-11-29
 
 Initial public release of the msearch engine (Sandman Corporation).

@@ -33,7 +33,8 @@ SRC := src/main.c src/agent.c src/protocol.c src/query.c src/rank.c \
        src/core/semantics.c src/core/crawl.c src/core/report.c \
        src/core/worker.c src/core/cache.c src/core/errors.c src/core/autofix.c \
        src/core/guide.c src/core/discover.c src/core/relevance.c src/core/intensity.c \
-       src/core/collections.c src/core/tips.c \
+       src/core/collections.c src/core/tips.c src/core/auto.c \
+       src/core/ingest.c src/core/ds.c src/core/dedup.c \
        third_party/jsmn/jsmn.c
 OBJ := $(SRC:.c=.o)
 
@@ -65,25 +66,34 @@ tests/test_intensity:     tests/test_intensity.c     $(TESTOBJ)
 tests/test_render_source: tests/test_render_source.c $(TESTOBJ)
 tests/test_collections:   tests/test_collections.c   $(TESTOBJ)
 tests/test_tips:          tests/test_tips.c          $(TESTOBJ)
+tests/test_profile:       tests/test_profile.c       $(TESTOBJ)
+tests/test_native_attach: tests/test_native_attach.c $(TESTOBJ)
+tests/test_seeds:        tests/test_seeds.c        $(TESTOBJ)
+tests/test_ds:           tests/test_ds.c           $(TESTOBJ)
+tests/test_ingest:       tests/test_ingest.c       $(TESTOBJ)
+tests/test_dedup:        tests/test_dedup.c        $(TESTOBJ)
 
 tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
       tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide \
       tests/test_registry tests/test_relevance tests/test_intensity \
-      tests/test_render_source tests/test_collections tests/test_tips:
+      tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
+      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup:
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
       tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide \
       tests/test_registry tests/test_relevance tests/test_intensity \
-      tests/test_render_source tests/test_collections tests/test_tips
+      tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
+      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup
 	@for t in tests/test_m0 tests/test_provider tests/test_url tests/test_db \
 	          tests/test_agent tests/test_native_filter tests/test_extract \
 	          tests/test_m34 tests/test_chart tests/test_migrate \
 	          tests/test_frontier tests/test_guide tests/test_registry \
 	          tests/test_relevance tests/test_intensity \
-	          tests/test_render_source tests/test_collections tests/test_tips; do \
+	          tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
+	          tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup; do \
 	  echo "== $$t"; ./$$t || exit 1; done
 
 test-live: msearch
@@ -99,7 +109,8 @@ clean:
 	      tests/test_migrate \
 	      tests/test_frontier tests/test_guide tests/test_registry \
 	      tests/test_relevance tests/test_intensity \
-	      tests/test_render_source tests/test_collections tests/test_tips \
+	      tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
+	      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup \
 	      g0_capability.db tests/g0_capability.db \
 	      g0_scale_*.db g0_scale_*.db-journal
 

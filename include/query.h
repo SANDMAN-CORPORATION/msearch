@@ -22,5 +22,6 @@ void query_plan_free(query_plan_t *plan);
 int cmd_stats(sqlite3 *h, FILE *out);
 int cmd_query(sqlite3 *h, const char *q, FILE *out);
 int cmd_graph(sqlite3 *h, FILE *out);
+int cmd_profile(sqlite3 *h, const char *coll, FILE *out);
 
 #endif

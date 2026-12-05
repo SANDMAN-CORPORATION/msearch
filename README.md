@@ -1,11 +1,13 @@
-# Meta Search (msearch)
+# Meta Seer
 
-**A local-first meta-search & web crawler for data collection and research.** Meta Search
+**A local-first meta-search & web crawler for data collection and research.** Meta Seer
 turns a question into structured, inspectable research over a persistent, user-controlled
-corpus — crawling the Digital World (online) into Local Datasets (offline) for data science,
+corpus — crawling live web scenarios (online) into Local Datasets (offline) for data science,
 research, and investigation. No AI required; no cloud required.
 
-> Meta Search (command: `msearch`) is a product of **Sandman Corporation**.
+> **Meta Seer** is the official project name. The binary and GitHub repository are named
+> `msearch` (so commands read `msearch …`); "Meta Seer" and "msearch" refer to the same
+> product, a project of **Sandman Corporation**.
 > Licensed under the **PolyForm Noncommercial License 1.0.0** — free for personal,
     educational, and noncommercial use. **Commercial use requires a paid license**
     (see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)).
@@ -31,7 +33,12 @@ and stores them in an offline, indexable corpus for research and data science.
 
 ## Features
 
-- Deterministic multi-perspective query planning (`base`, `definition`, `implementation`, `research`).
+- Crawler-first, seed-driven: `msearch <url>` fetches a page, `msearch crawl/discover <url>`
+  expands a host (sitemaps + links), `--seed-file <list>` seeds the frontier. Search queries
+  YOUR own index; no third-party engine is the discovery source.
+- Dataset profile: `msearch profile [collection]` — deterministic content-type/host/timeline
+  breakdown + near-duplicate clusters, rendered as terminal charts (no AI).
+- Deterministic single-query planning over the local FTS index (works offline).
 - Native FTS5 retrieval over a local corpus (works offline).
 - Autonomous same-host crawler with a persistent, resumable frontier, bounded concurrency,
   per-host politeness (robots + Crawl-delay), sitemap ingestion, and a real crawl-graph dataset.
@@ -44,8 +51,18 @@ and stores them in an offline, indexable corpus for research and data science.
   results, source count, and crawl depth in one preset.
 - Named collections (datasets): label pages into many-to-many collections
   (`msearch collections new|use|list|rename|rm|label`), then scope `stats`/`export` to one.
-- Search-engine feel: `!gh`/`!yt`/`!so`/`!w`/`!mdn` scope a query to a host, `!!` forces online,
-  results show host chips + a facet line, and empty states suggest the next move.
+- Search-engine feel: `!gh`/`!yt`/`!so`/`!w`/`!mdn` scope a query to a host, `!! <host>` crawls that
+  host, results show host chips + a facet line, and empty states suggest the next move.
+- Full auto-pipeline: a URL crawls itself, `add` auto-enqueues links, a background worker drains
+  the frontier, and a topic query on an empty corpus auto-seeds (bounded inline + background).
+- Compact + dedup: per-record gzip of raw bodies (text pages keep passages only),
+  exact-hash + SimHash near-duplicate gate + MinHash-LSH + per-host/collection
+  boilerplate stripping; `msearch compact` re-gzips/dedupes an existing corpus.
+  Only new, non-redundant content is stored.
+- Search-engine freshness: adaptive recrawl intervals + conditional GET (304) +
+  sitemap `lastmod` hints + surface-mode depth cap for mega-hosts.
+- Bulk ingest & connectors: `msearch ingest cc|wiki` (Common Crawl/Wikipedia) and
+  `msearch ds arxiv|data.gov|oai|github` build the corpus from keyless sources.
 - Rookie-to-data-scientist guidance: just-in-time tips after add/crawl/search/export and
   `msearch learn collect|search|organize|export` short lessons.
 - TTY-aware output: color only on a terminal, honors `NO_COLOR`, `--no-color`, `--plain`
@@ -99,7 +116,8 @@ msearch "What is the WASI component model?"   # one-shot: local search + rank
 msearch crawl https://example.com            # autonomous same-host scrape (foreground)
 msearch crawl https://example.com --depth 3 --max-pages 200 --workers 8
 msearch crawl --resume         # continue a pending frontier
-msearch crawl --status         # frontier + last run overview
+msearch crawl --status         # frontier + last-run overview
+msearch crawl --seed-file <list>  # seed the frontier from a URL list
 msearch discover https://example.com         # metadata-only source registry fill
 msearch scrape --relevant "your query"       # relevance-gated scrape of registry
 msearch scrape https://example.com/page      # scrape one URL
@@ -110,8 +128,13 @@ msearch collections new research               # create a named dataset
 msearch collections use research              # switch the active dataset
 msearch collections list                      # list datasets + page counts
 msearch stats research                        # per-collection overview
-msearch export csv out.csv research           # export one dataset for pandas/R
+msearch profile research                      # dataset profile (types, hosts, timeline)
+msearch export csv out.csv research           # export one dataset (pandas/R)
 msearch learn collect                         # short data-science lesson
+msearch ingest wiki "WASI"                     # bulk ingest a Wikipedia article
+msearch ingest cc "example.com/*" --limit 20   # bulk ingest from Common Crawl (zlib)
+msearch ds arxiv "wasi" --max 5                # data connectors (metadata pages)
+msearch ds data.gov "climate" --max 5
 msearch serve 8765            # local HTTP API on 127.0.0.1:8765
 msearch export corpus.json    # dump the corpus as JSON (data science)
 msearch promote https://example.com/page      # mark a source preferred

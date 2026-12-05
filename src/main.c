@@ -34,6 +34,10 @@
 #include "intensity.h"
 #include "collections.h"
 #include "tips.h"
+#include "auto.h"
+#include "ingest.h"
+#include "ds.h"
+#include "dedup.h"
 
 static void env_set(const char *k, const char *v) {
 #ifdef _WIN32
@@ -56,7 +60,24 @@ static long corpus_page_count(const char *mem_path) {
     return c;
 }
 
+/* Heuristic: does this input look like a URL/host rather than a search query?
+   True if it has "://", or is a bare host[:port][/path] with a dot and no spaces. */
+static int looks_like_url(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strstr(s, "://")) return 1;
+    const char *slash = strchr(s, '/');
+    size_t hostlen = slash ? (size_t)(slash - s) : strlen(s);
+    if (hostlen == 0 || hostlen > 253) return 0;
+    int dot = 0;
+    for (size_t i = 0; i < hostlen; i++) {
+        if (s[i] == ' ') return 0;
+        if (s[i] == '.') dot = 1;
+    }
+    return dot;
+}
+
 static volatile sig_atomic_t g_cancel = 0;
+static int g_no_worker = 0;
 static void on_sigint(int s) { (void)s; g_cancel = 1; }
 
 static void maybe_tip(const char *action, const char *mem_path, int suppressed) {
@@ -154,9 +175,43 @@ static int run_add(const char *mem_path, const char *url) {
     int ac = db_acquire_page(db, &page, &page_id);
     int ret;
     if (ac == 1) { printf("duplicate (no-op): %s\n", fr.final_url); ret = 0; }
-    else if (ac == 0) { printf("stored page %lld: %s (%zu passages)\n", (long long)page_id, fr.final_url, er.passage_count); ret = 0; registry_mark_scraped(db, fr.final_url, "ok");
-        char coll[256]; if (collection_current(h, coll, sizeof coll) == 0) collection_label(h, page_id, coll); }
+    else if (ac == 0) { printf("stored page %lld: %s\n", (long long)page_id, fr.final_url); ret = 0; registry_mark_scraped(db, fr.final_url, "ok");
+        char coll[256]; if (collection_current(h, coll, sizeof coll) == 0) collection_label(h, page_id, coll);
+        char textbuf[8192]; size_t to = 0;
+        for (size_t i = 0; i < er.passage_count && to + 1 < sizeof textbuf; i++)
+            to += (size_t)snprintf(textbuf + to, sizeof textbuf - to, "%s ", er.passages[i]);
+        dedup_record(h, page_id, textbuf);
+        dedup_strip_boilerplate(h, page_id, host, coll);
+        compact_raw_body(h, page_id); }
     else { fprintf(stderr, "msearch add: db write failed\n"); ret = 1; }
+
+    /* Auto-pipeline: enqueue same-host links so a worker keeps crawling. */
+    if (ret == 0 && fr.body) {
+        char links[32][1024];
+        int nl = extract_links(fr.final_url, links, 32);
+        int enq = 0;
+        for (int i = 0; i < nl; i++) {
+            char full[1024];
+            if (links[i][0] == '/') snprintf(full, sizeof full, "https://%s%s", host, links[i]);
+            else snprintf(full, sizeof full, "%s", links[i]);
+            char fc[1024];
+            if (url_canonicalize(full, fc, sizeof fc) != 0) continue;
+            char lh[256] = {0};
+            CURLU *lu = curl_url();
+            if (lu && curl_url_set(lu, CURLUPART_URL, fc, 0) == CURLUE_OK) {
+                char *th = NULL;
+                if (curl_url_get(lu, CURLUPART_HOST, &th, 0) == CURLUE_OK && th) {
+                    snprintf(lh, sizeof lh, "%s", th);
+                    for (char *x = lh; *x; x++) *x = (char)tolower((unsigned char)*x);
+                    curl_free(th);
+                }
+                curl_url_cleanup(lu);
+            }
+            if (strcasecmp(lh, host) != 0) continue;
+            if (frontier_enqueue(db, fc, 1, 500000.0) == 1) enq++;
+        }
+        if (enq > 0 && !g_no_worker) auto_spawn_worker(mem_path);
+    }
 
     extract_result_free(&er);
     fetch_result_free(&fr);
@@ -276,18 +331,18 @@ static void welcome(void) {
     int c = use_color();
     const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
     printf("\n");
-    printf("  %s%s  Meta Search — local-first meta-search & web crawler%s\n", B, C, R);
-    printf("  Search the Digital World, crawl sites, build Local Datasets for research.\n\n");
+    printf("  %s%s  Meta Seer — local-first meta-search & web crawler%s\n", B, C, R);
+    printf("  Search the web scenarios, crawl sites, build Local Datasets for research.\n\n");
     printf("  Type a question and press Enter. Blank line or Ctrl-D exits.\n");
     printf("  %sCommands:%s /help  /stats  /add <url>  /export  /quit\n\n", B, R);
 }
 
 static void usage(void) {
     int c = use_color();
-    const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *D = c ? "\033[2m" : "", *R = c ? "\033[0m" : "";
+    const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
     printf("%s%sUSAGE%s\n", B, C, R);
     printf(
-"Meta Search — local-first meta-search & web crawler (Sandman Corporation)\n\n"
+"Meta Seer — local-first meta-search & web crawler (Sandman Corporation)\n\n"
 "SEARCH\n"
 "  msearch                       full-screen app (type to search)\n"
 "  msearch --cli                 classic developer CLI\n"
@@ -296,7 +351,8 @@ static void usage(void) {
 "  msearch query \"<terms>\"        deterministic full-text search\n"
 "COLLECT\n"
 "  msearch add <url> [<url> ...] fetch page(s) into the corpus\n"
-"  msearch crawl <url>           crawl a site (same-host) into Local Datasets\n"
+"  msearch crawl <url>           crawl a site (same-host)\n"
+"  msearch crawl --seed-file <list>  seed the frontier from a URL list\n"
 "  msearch crawl --resume        continue a pending frontier\n"
 "  msearch crawl --status        frontier + last-run overview\n"
 "  msearch discover <url>        metadata-only source registry fill\n"
@@ -304,17 +360,24 @@ static void usage(void) {
 "ORGANIZE\n"
 "  msearch collections [list|new|use|rename|rm|label]\n"
 "  msearch stats [collection]    corpus / per-collection overview\n"
+"  msearch profile [collection]  dataset profile (types, hosts, timeline)\n"
 "  msearch graph                 near-duplicate clusters\n"
+"  msearch compact               re-gzip raw bodies + strip boilerplate\n"
 "  msearch export <fmt> <file> [collection]   md|json|csv|graph|bib\n"
 "LEARN\n"
 "  msearch learn [collect|search|organize|export]\n"
 "  msearch guide                 configure optional discovery (SearXNG / Brave)\n"
+"INGEST\n"
+"  msearch ingest cc <pattern> [--limit N]   Common Crawl (needs zlib)\n"
+"  msearch ingest wiki <title> [--lang en]   Wikipedia summary\n"
+"DATA\n"
+"  msearch ds arxiv|data.gov|oai|github <arg> [--max N]\n"
 "META\n"
 "  msearch serve [port]          local HTTP API (default 8765)\n"
 "  msearch promote|policy|forget|recrawl <url> [arg]\n"
 "  msearch update | report | doctor | help | version\n\n"
 "Providers: MSEARCH_PROVIDER=native|local|stub|web|ddg|brave|searxng (default: native)\n"
-"Modes:     Digital World (online) / Local Datasets (offline) — auto-detected\n"
+"Modes:     web scenarios (online) / Local Datasets (offline) — auto-detected\n"
 "Output:    --plain (line records)  --no-color  --border  --json\n"
 "Corpus:    ~/.msearch/memory.db (override: MSEARCH_MEMORY)\n"
 "Docs:      docs/USER_GUIDE.md\n");
@@ -354,6 +417,7 @@ static int crawl_status(const char *mem_path) {
 
 static int run_crawl(const char *mem_path, int argc, char **argv) {
     const char *url = "";
+    const char *seedfile = NULL;
     int background = 0, resume = 0, status = 0;
     crawl_cfg_t cfg;
     memset(&cfg, 0, sizeof cfg);
@@ -364,6 +428,7 @@ static int run_crawl(const char *mem_path, int argc, char **argv) {
         else if (!strcmp(argv[i], "--status")) status = 1;
         else if (!strcmp(argv[i], "--allow-external")) cfg.allow_external = 1;
         else if (!strcmp(argv[i], "--skip-near-dup")) cfg.skip_near_dup = 1;
+        else if (!strcmp(argv[i], "--seed-file") && i + 1 < argc) seedfile = argv[++i];
         else if (!strcmp(argv[i], "--depth") && i + 1 < argc) cfg.max_depth = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-pages") && i + 1 < argc) cfg.max_pages = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--workers") && i + 1 < argc) cfg.workers = atoi(argv[++i]);
@@ -374,11 +439,33 @@ static int run_crawl(const char *mem_path, int argc, char **argv) {
     if (cfg.max_pages <= 0) cfg.max_pages = 500;
     if (cfg.workers <= 0) cfg.workers = 6;
     if (!cfg.scope) cfg.scope = "host";
+    (void)background;
 
     volatile int *cancel = (volatile int *)&g_cancel;
     if (status) return crawl_status(mem_path);
+    /* Seed file: enqueue every URL into the frontier (drained below). */
+    if (seedfile) {
+        ms_db_t *cdb = NULL;
+        if (db_corpus_open_rw(mem_path, &cdb) == 0) {
+            FILE *sf = fopen(seedfile, "r");
+            if (sf) {
+                char line[2048];
+                while (fgets(line, sizeof line, sf)) {
+                    size_t z = strlen(line);
+                    while (z && (line[z-1] == '\n' || line[z-1] == '\r' || line[z-1] == ' ')) line[--z] = 0;
+                    if (line[0]) frontier_enqueue(cdb, line, 0, 1000000.0);
+                }
+                fclose(sf);
+                printf("seeded frontier from %s\n", seedfile);
+            } else {
+                fprintf(stderr, "cannot read seed file: %s\n", seedfile);
+            }
+            db_close(cdb);
+        }
+    }
     if (resume) return crawl_drain(&cfg, crawl_progress_print, NULL, cancel);
     if (!url[0]) {
+        if (seedfile) return crawl_drain(&cfg, crawl_progress_print, NULL, cancel);
         printf("usage: msearch crawl <url> [--depth N] [--max-pages N] [--workers N]\n"
                "       [--scope host|domain] [--allow-external] [--skip-near-dup]\n"
                "       [--background] [--resume | --status]\n");
@@ -416,6 +503,7 @@ int main(int argc, char **argv) {
             if (strcmp(argv[i], "--plain") == 0) opt_plain = 1;
             else if (strcmp(argv[i], "--no-color") == 0) opt_no_color = 1;
             else if (strcmp(argv[i], "--border") == 0) opt_border = 1;
+            else if (strcmp(argv[i], "--no-worker") == 0 || strcmp(argv[i], "--foreground") == 0) g_no_worker = 1;
         }
         cli_set_output(opt_plain, opt_no_color, opt_border);
     }
@@ -451,12 +539,12 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc >= 2 && (strcmp(argv[1],"version")==0 || strcmp(argv[1],"--version")==0 || strcmp(argv[1],"-V")==0)) {
-        printf("msearch 0.1.0 (Sandman Corporation)\n");
+        printf("Meta Seer 0.1.0 (msearch) (Sandman Corporation)\n");
         curl_global_cleanup();
         return 0;
     }
     if (argc >= 2 && strcmp(argv[1],"doctor")==0) {
-        printf("msearch doctor\n");
+        printf("Meta Seer doctor (msearch)\n");
         printf("  version:   0.1.0\n");
         printf("  platform:  %s\n",
 #ifdef _WIN32
@@ -467,7 +555,7 @@ int main(int argc, char **argv) {
         printf("  corpus:    %s\n", mem_path);
         printf("  provider:  %s\n", getenv("MSEARCH_PROVIDER") ? getenv("MSEARCH_PROVIDER") : "native (default)");
         printf("  model:     %s\n", getenv("MSEARCH_MODEL_URL") ? "configured" : "disabled (deterministic)");
-        printf("  online:    %s\n", net_online() ? "yes (Digital World)" : "no (Local Datasets)");
+        printf("  online:    %s\n", net_online() ? "yes (web scenarios)" : "no (Local Datasets)");
         printf("  ollama:    %s\n", ollama_available() ? "available" : "not installed");
         printf("  worker:    %s\n", worker_alive() ? "running" : "idle");
         printf("  cache:     24h TTL in corpus\n");
@@ -537,6 +625,45 @@ int main(int argc, char **argv) {
         }
         if (n == 0) { fprintf(stderr, "usage: msearch add <url> [<url> ...] [--file <list>]\n"); curl_global_cleanup(); return 1; }
         maybe_tip("add", mem_path, cli_plain() || !isatty(1) || assume_yes);
+        curl_global_cleanup();
+        return rc;
+    }
+
+    /* msearch ingest cc|wiki — bulk corpus ingest (explicit). */
+    if (argc >= 3 && strcmp(argv[1], "ingest") == 0) {
+        const char *sub = argv[2];
+        int limit = 10, rc = 1;
+        const char *crawl = NULL, *lang = NULL;
+        const char *arg = argc >= 4 ? argv[3] : "";
+        for (int i = 4; i < argc; i++) {
+            if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--crawl") && i + 1 < argc) crawl = argv[++i];
+            else if (!strcmp(argv[i], "--lang") && i + 1 < argc) lang = argv[++i];
+        }
+        if (!strcmp(sub, "cc")) rc = ingest_commoncrawl(arg, limit, crawl, mem_path);
+        else if (!strcmp(sub, "wiki")) rc = ingest_wikipedia(arg, lang, mem_path);
+        else fprintf(stderr, "usage: msearch ingest cc <url-pattern> [--limit N] [--crawl ID] | wiki <title> [--lang en]\n");
+        curl_global_cleanup();
+        return rc;
+    }
+
+    /* msearch ds arxiv|data.gov|oai|github — data-science connectors. */
+    if (argc >= 3 && strcmp(argv[1], "ds") == 0) {
+        const char *sub = argv[2];
+        const char *arg = argc >= 4 ? argv[3] : "";
+        int max = 10, rc = 1;
+        const char *set = NULL, *prefix = NULL, *path = NULL;
+        for (int i = 4; i < argc; i++) {
+            if (!strcmp(argv[i], "--max") && i + 1 < argc) max = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--set") && i + 1 < argc) set = argv[++i];
+            else if (!strcmp(argv[i], "--prefix") && i + 1 < argc) prefix = argv[++i];
+            else if (!strcmp(argv[i], "--path") && i + 1 < argc) path = argv[++i];
+        }
+        if (!strcmp(sub, "arxiv")) rc = ds_arxiv(arg, max, mem_path);
+        else if (!strcmp(sub, "data.gov")) rc = ds_datagov(arg, max, mem_path);
+        else if (!strcmp(sub, "oai")) rc = ds_oai(arg, set, prefix, mem_path);
+        else if (!strcmp(sub, "github")) rc = ds_github(arg, path, mem_path);
+        else fprintf(stderr, "usage: msearch ds arxiv|data.gov|oai|github <arg> [--max N]\n");
         curl_global_cleanup();
         return rc;
     }
@@ -618,14 +745,34 @@ int main(int argc, char **argv) {
         return rc;
     }
 
+    /* msearch compact — re-gzip raw bodies + strip boilerplate (opt-in). */
+    if (argc >= 2 && strcmp(argv[1], "compact") == 0) {
+        ms_db_t *db = NULL;
+        if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
+        sqlite3 *h = db_handle(db);
+        long long ids[100000]; int n = 0;
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(h, "SELECT id FROM page", -1, &st, NULL) == SQLITE_OK) {
+            while (n < 100000 && sqlite3_step(st) == SQLITE_ROW) ids[n++] = sqlite3_column_int64(st, 0);
+            sqlite3_finalize(st);
+        }
+        long long saved = 0;
+        for (int i = 0; i < n; i++) { long long s = compact_raw_body(h, ids[i]); if (s > 0) saved += s; }
+        printf("compacted %d pages, saved %lld bytes\n", n, saved);
+        db_close(db);
+        curl_global_cleanup();
+        return 0;
+    }
+
     /* Local deterministic queries + viz. msearch stats [collection]|query|graph. */
-    if (argc >= 2 && (strcmp(argv[1],"stats")==0 || strcmp(argv[1],"query")==0 || strcmp(argv[1],"graph")==0)) {
+    if (argc >= 2 && (strcmp(argv[1],"stats")==0 || strcmp(argv[1],"query")==0 || strcmp(argv[1],"graph")==0 || strcmp(argv[1],"profile")==0)) {
         ms_db_t *db = NULL;
         if (db_corpus_open_rw(mem_path, &db) != 0) { fprintf(stderr, "cannot open corpus\n"); curl_global_cleanup(); return 1; }
         sqlite3 *h = db_handle(db);
         int rc;
         if (strcmp(argv[1],"stats")==0) rc = (argc >= 3) ? collection_stats(h, argv[2], stdout) : cmd_stats(h, stdout);
         else if (strcmp(argv[1],"graph")==0) rc = cmd_graph(h, stdout);
+        else if (strcmp(argv[1],"profile")==0) rc = cmd_profile(h, argc >= 3 ? argv[2] : NULL, stdout);
         else rc = cmd_query(h, argc >= 3 ? argv[2] : "", stdout);
         db_close(db);
         curl_global_cleanup();
@@ -805,6 +952,7 @@ int main(int argc, char **argv) {
                 strcmp(argv[i], "--auto-scrape") == 0 || strcmp(argv[i], "--plain") == 0 ||
                 strcmp(argv[i], "--no-color") == 0 || strcmp(argv[i], "--border") == 0) continue;
             if (strcmp(argv[i], "--intensity") == 0) { i++; continue; }
+            if (strcmp(argv[i], "--seed-file") == 0) { i++; continue; }
             if (!first) strncat(buf, " ", sizeof buf - strlen(buf) - 1);
             strncat(buf, argv[i], sizeof buf - strlen(buf) - 1);
             first = 0;
@@ -819,7 +967,24 @@ int main(int argc, char **argv) {
                 else fprintf(stderr, "auto-scrape: no relevant registry sources (run: msearch discover <url>)\n");
             }
         }
-        if (buf[0]) { rc = cli_run_one_ex(db, provider, buf, (volatile int *)&g_cancel, json); }
+        if (buf[0]) {
+            if (!json && buf[0] == '!' && buf[1] == '!') {
+                /* `!! <host>` expands/crawls that host to seed the corpus. */
+                char hbuf[1024]; snprintf(hbuf, sizeof hbuf, buf + 2);
+                char *h = hbuf; while (*h == ' ') h++;
+                char *e = h + strlen(h); while (e > h && e[-1] == ' ') e--; *e = 0;
+                if (*h) rc = g_no_worker ? auto_crawl_url_nw(mem_path, h) : auto_crawl_url(mem_path, h, 3, 200);
+                else rc = cli_run_one_ex(db, provider, buf, (volatile int *)&g_cancel, json);
+            } else if (looks_like_url(buf) && !json) {
+                /* URL/host input crawls (fetch + follow links); never searches. */
+                rc = g_no_worker ? auto_crawl_url_nw(mem_path, buf) : auto_crawl_url(mem_path, buf, 3, 200);
+            } else {
+                /* Topic query: auto-seed (bounded inline + background) on empty corpus. */
+                if (!json && corpus_page_count(mem_path) == 0)
+                    auto_seed(mem_path, NULL, 10, 2);
+                rc = cli_run_one_ex(db, provider, buf, (volatile int *)&g_cancel, json);
+            }
+        }
         else { if (isatty(0)) welcome(); rc = cli_run_loop_ex(db, provider, (volatile int *)&g_cancel, json); }
     } else if (cli) {
         if (isatty(0)) welcome();
