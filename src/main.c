@@ -970,7 +970,7 @@ int main(int argc, char **argv) {
         if (buf[0]) {
             if (!json && buf[0] == '!' && buf[1] == '!') {
                 /* `!! <host>` expands/crawls that host to seed the corpus. */
-                char hbuf[1024]; snprintf(hbuf, sizeof hbuf, buf + 2);
+                char hbuf[1024]; snprintf(hbuf, sizeof hbuf, "%s", buf + 2);
                 char *h = hbuf; while (*h == ' ') h++;
                 char *e = h + strlen(h); while (e > h && e[-1] == ' ') e--; *e = 0;
                 if (*h) rc = g_no_worker ? auto_crawl_url_nw(mem_path, h) : auto_crawl_url(mem_path, h, 3, 200);

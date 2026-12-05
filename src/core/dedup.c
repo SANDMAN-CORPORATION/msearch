@@ -200,15 +200,26 @@ int dedup_strip_boilerplate(sqlite3 *h, long long page_id, const char *host, con
     for (int i = 0; i < nr; i++) {
         if (!rows[i].text[0]) continue;
         sqlite3_stmt *c = NULL;
-        if (sqlite3_prepare_v2(h,
-            "SELECT COUNT(*) FROM passage p JOIN page pg ON pg.id=p.page_id "
-            "JOIN link l ON l.id=pg.link_id JOIN source s ON s.id=l.source_id "
-            "JOIN domain d ON d.id=s.domain_id "
-            "WHERE p.text=? AND d.host=? AND p.page_id<>?",
-            -1, &c, NULL) == SQLITE_OK) {
+        char q[1024];
+        if (coll && coll[0])
+            snprintf(q, sizeof q,
+                "SELECT COUNT(*) FROM passage p JOIN page pg ON pg.id=p.page_id "
+                "JOIN link l ON l.id=pg.link_id JOIN source s ON s.id=l.source_id "
+                "JOIN domain d ON d.id=s.domain_id "
+                "WHERE p.text=? AND d.host=? AND p.page_id<>? "
+                "AND EXISTS (SELECT 1 FROM page_collection pc JOIN collection c2 ON c2.id=pc.collection_id "
+        "  WHERE pc.page_id=pg.id AND c2.name=?)");
+        else
+            snprintf(q, sizeof q,
+                "SELECT COUNT(*) FROM passage p JOIN page pg ON pg.id=p.page_id "
+                "JOIN link l ON l.id=pg.link_id JOIN source s ON s.id=l.source_id "
+                "JOIN domain d ON d.id=s.domain_id "
+                "WHERE p.text=? AND d.host=? AND p.page_id<>?");
+        if (sqlite3_prepare_v2(h, q, -1, &c, NULL) == SQLITE_OK) {
             sqlite3_bind_text(c, 1, rows[i].text, -1, SQLITE_STATIC);
             sqlite3_bind_text(c, 2, host ? host : "", -1, SQLITE_STATIC);
             sqlite3_bind_int64(c, 3, page_id);
+            if (coll && coll[0]) sqlite3_bind_text(c, 4, coll, -1, SQLITE_STATIC);
             if (sqlite3_step(c) == SQLITE_ROW) {
                 int others = sqlite3_column_int(c, 0);
                 if (others >= 2) rows[i].drop = 1; /* repeated boilerplate */
@@ -239,6 +250,7 @@ long long compact_raw_body(sqlite3 *h, long long page_id) {
     if (!h) return -1;
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h, "SELECT raw_body, length(raw_body) FROM page WHERE id=?", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, page_id);
     const unsigned char *raw = NULL; int rawlen = 0;
     if (sqlite3_step(st) == SQLITE_ROW) {
         raw = sqlite3_column_blob(st, 0);
