@@ -51,13 +51,13 @@ static const char *SESSION_SCHEMA =
 " FOREIGN KEY (query_id) REFERENCES query(id));";
 
 static const char *MEMORY_SCHEMA =
-"CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-"CREATE TABLE domain ("
+"CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+"CREATE TABLE IF NOT EXISTS domain ("
 " id INTEGER PRIMARY KEY,"
 " host TEXT NOT NULL UNIQUE,"
 " first_seen INTEGER NOT NULL,"
 " last_seen INTEGER NOT NULL);"
-"CREATE TABLE source ("
+"CREATE TABLE IF NOT EXISTS source ("
 " id INTEGER PRIMARY KEY,"
 " domain_id INTEGER NOT NULL,"
 " path_key TEXT,"
@@ -75,21 +75,21 @@ static const char *MEMORY_SCHEMA =
 " created_at INTEGER NOT NULL,"
 " last_seen INTEGER NOT NULL,"
 " FOREIGN KEY (domain_id) REFERENCES domain(id));"
-"CREATE TABLE link ("
+"CREATE TABLE IF NOT EXISTS link ("
 " id INTEGER PRIMARY KEY,"
 " source_id INTEGER NOT NULL,"
 " canonical_url TEXT NOT NULL UNIQUE,"
 " first_seen INTEGER NOT NULL,"
 " last_seen INTEGER NOT NULL,"
 " FOREIGN KEY (source_id) REFERENCES source(id));"
-"CREATE TABLE source_policy ("
+"CREATE TABLE IF NOT EXISTS source_policy ("
 " source_id INTEGER PRIMARY KEY,"
 " use_for_search INTEGER NOT NULL DEFAULT 1 CHECK (use_for_search IN (0,1)),"
 " use_for_crawl INTEGER NOT NULL DEFAULT 1 CHECK (use_for_crawl IN (0,1)),"
 " use_for_recrawl INTEGER NOT NULL DEFAULT 0 CHECK (use_for_recrawl IN (0,1)),"
 " user_weight REAL NOT NULL DEFAULT 0.0,"
 " FOREIGN KEY (source_id) REFERENCES source(id));"
-"CREATE TABLE page ("
+"CREATE TABLE IF NOT EXISTS page ("
 " id INTEGER PRIMARY KEY,"
 " link_id INTEGER NOT NULL UNIQUE,"
 " final_url TEXT NOT NULL,"
@@ -102,7 +102,7 @@ static const char *MEMORY_SCHEMA =
 "   CHECK (discovered_via IN ('manual','discovered','declared','provider')),"
 " fetched_at INTEGER NOT NULL,"
 " FOREIGN KEY (link_id) REFERENCES link(id));"
-"CREATE TABLE passage ("
+"CREATE TABLE IF NOT EXISTS passage ("
 " id INTEGER PRIMARY KEY,"
 " page_id INTEGER NOT NULL,"
 " ordinal INTEGER NOT NULL CHECK (ordinal >= 1),"
@@ -111,17 +111,17 @@ static const char *MEMORY_SCHEMA =
 " UNIQUE(page_id, ordinal),"
 " UNIQUE(page_id, text_hash),"
 " FOREIGN KEY (page_id) REFERENCES page(id) ON DELETE CASCADE);"
-"CREATE TABLE scenario ("
+"CREATE TABLE IF NOT EXISTS scenario ("
 " id INTEGER PRIMARY KEY,"
 " name TEXT NOT NULL UNIQUE,"
 " created_at INTEGER NOT NULL);"
-"CREATE TABLE source_scenario ("
+"CREATE TABLE IF NOT EXISTS source_scenario ("
 " source_id INTEGER NOT NULL,"
 " scenario_id INTEGER NOT NULL,"
 " PRIMARY KEY (source_id, scenario_id),"
 " FOREIGN KEY (source_id) REFERENCES source(id),"
 " FOREIGN KEY (scenario_id) REFERENCES scenario(id));"
-"CREATE TABLE cache ("
+"CREATE TABLE IF NOT EXISTS cache ("
 " provider TEXT NOT NULL,"
 " query TEXT NOT NULL,"
 " results_json TEXT NOT NULL,"
@@ -132,29 +132,17 @@ int db_memory_init(const char *path) {
     sqlite3 *h = NULL;
     if (sqlite3_open(path, &h) != SQLITE_OK) { sqlite3_close(h); return -1; }
     exec(h, "PRAGMA foreign_keys=ON;");
-    sqlite3_stmt *st = NULL;
-    int has_meta = 0;
-    if (sqlite3_prepare_v2(h,
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='meta'",
-        -1, &st, NULL) == SQLITE_OK) {
-        if (sqlite3_step(st) == SQLITE_ROW) has_meta = 1;
-        sqlite3_finalize(st);
-    }
-    if (!has_meta) {
-        if (exec(h, "BEGIN;") != 0) { sqlite3_close(h); return -1; }
-        if (exec(h, MEMORY_SCHEMA) != 0 ||
-            exec(h, "INSERT INTO meta(key,value) VALUES('schema_version','4');") != 0 ||
-            exec(h, "COMMIT;") != 0) {
-            exec(h, "ROLLBACK;");
-            sqlite3_close(h);
-            return -1;
-        }
-        /* FTS5 contentless_delete needs SQLite 3.43+; fall back on older builds. */
-        const char *fts = sqlite3_libversion_number() >= 3043000
-            ? "CREATE VIRTUAL TABLE passage_fts USING fts5(text, content='', contentless_delete=1, tokenize='unicode61 tokenchars ''_-.''');"
-            : "CREATE VIRTUAL TABLE passage_fts USING fts5(text, content='', tokenize='unicode61 tokenchars ''_-.''');";
-        exec(h, fts);
-    }
+    /* Idempotently ensure the base schema. Running this unconditionally repairs
+       partial/legacy databases that have a `meta` table but are missing base
+       tables (which previously made db_migrate emit "no such table" errors). */
+    if (exec(h, MEMORY_SCHEMA) != 0) { sqlite3_close(h); return -1; }
+    /* FTS5 contentless_delete needs SQLite 3.43+; fall back on older builds. */
+    const char *fts = sqlite3_libversion_number() >= 3043000
+        ? "CREATE VIRTUAL TABLE IF NOT EXISTS passage_fts USING fts5(text, content='', contentless_delete=1, tokenize='unicode61 tokenchars ''_-.''');"
+        : "CREATE VIRTUAL TABLE IF NOT EXISTS passage_fts USING fts5(text, content='', tokenize='unicode61 tokenchars ''_-.''');";
+    exec(h, fts);
+    /* Seed the schema version for brand-new databases; existing rows are kept. */
+    exec(h, "INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version','4');");
     db_migrate(h);
     sqlite3_close(h);
     return 0;
