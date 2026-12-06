@@ -642,87 +642,211 @@ int db_migrate(sqlite3 *h) {
         exec(h, "ROLLBACK;");
         return -1;
     }
-    exec(h, "UPDATE meta SET value='8' WHERE key='schema_version';");
+    /* v9: non-destructive boilerplate flag + per-entry frontier scope. */
+    if (!col_exists(h, "passage", "boilerplate"))
+        exec(h, "ALTER TABLE passage ADD COLUMN boilerplate INTEGER NOT NULL DEFAULT 0;");
+    if (!col_exists(h, "frontier", "scope"))
+        exec(h, "ALTER TABLE frontier ADD COLUMN scope TEXT NOT NULL DEFAULT 'external';");
+    if (!col_exists(h, "frontier", "scope_value"))
+        exec(h, "ALTER TABLE frontier ADD COLUMN scope_value TEXT NOT NULL DEFAULT '';");
+    /* v10: durable job leases + worker ownership. */
+    if (!col_exists(h, "frontier", "owner"))
+        exec(h, "ALTER TABLE frontier ADD COLUMN owner TEXT;");
+    if (!col_exists(h, "frontier", "lease_until"))
+        exec(h, "ALTER TABLE frontier ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0;");
+    if (!col_exists(h, "crawl_run", "worker_id"))
+        exec(h, "ALTER TABLE crawl_run ADD COLUMN worker_id TEXT;");
+    /* v11: evidence & knowledge architecture. */
+    if (exec(h,
+        "CREATE TABLE IF NOT EXISTS page_snapshot("
+        " id INTEGER PRIMARY KEY, page_id INTEGER NOT NULL,"
+        " fetched_at INTEGER NOT NULL, content_hash TEXT,"
+        " extraction_version INTEGER NOT NULL DEFAULT 1, note TEXT);") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS claim("
+        " id INTEGER PRIMARY KEY, page_id INTEGER NOT NULL, passage_id INTEGER,"
+        " fingerprint TEXT NOT NULL, text TEXT NOT NULL, ordinal INTEGER NOT NULL DEFAULT 0,"
+        " extraction_version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL,"
+        " UNIQUE(page_id, passage_id, fingerprint));") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS evidence("
+        " id INTEGER PRIMARY KEY, claim_id INTEGER NOT NULL, relation TEXT NOT NULL,"
+        " target_claim_id INTEGER, source_id INTEGER, weight REAL NOT NULL DEFAULT 1.0,"
+        " created_at INTEGER NOT NULL);") != 0 ||
+        exec(h,
+        "CREATE TABLE IF NOT EXISTS source_citation("
+        " src_id INTEGER NOT NULL, cites_id INTEGER NOT NULL,"
+        " PRIMARY KEY(src_id, cites_id));") != 0) {
+        exec(h, "ROLLBACK;");
+        return -1;
+    }
+    if (!col_exists(h, "source", "publisher"))
+        exec(h, "ALTER TABLE source ADD COLUMN publisher TEXT;");
+    if (!col_exists(h, "source", "ownership_group"))
+        exec(h, "ALTER TABLE source ADD COLUMN ownership_group TEXT;");
+    if (!col_exists(h, "source", "original_url"))
+        exec(h, "ALTER TABLE source ADD COLUMN original_url TEXT;");
+    exec(h, "UPDATE meta SET value='11' WHERE key='schema_version';");
     if (exec(h, "COMMIT;") != 0) { exec(h, "ROLLBACK;"); return -1; }
     return 0;
 }
 
 /* ---- frontier ---- */
 
-int frontier_enqueue(ms_db_t *db, const char *url, int depth, double priority) {
+int frontier_enqueue_scoped(ms_db_t *db, const char *url, int depth, double priority,
+                            const char *scope, const char *value) {
     if (!db || !url) return -1;
     sqlite3_stmt *st = NULL;
     long long now = (long long)time(NULL);
     if (sqlite3_prepare_v2(db->h,
-        "INSERT OR IGNORE INTO frontier(url,depth,priority,state,attempts,enqueued_at,updated_at)"
-        " VALUES(?,?,?,0,0,?,?)", -1, &st, NULL) != SQLITE_OK) return -1;
+        "INSERT OR IGNORE INTO frontier(url,depth,priority,state,attempts,enqueued_at,updated_at,scope,scope_value)"
+        " VALUES(?,?,?,0,0,?,?,?,?)", -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_text(st, 1, url, -1, SQLITE_STATIC);
     sqlite3_bind_int(st, 2, depth);
     sqlite3_bind_double(st, 3, priority);
     sqlite3_bind_int64(st, 4, now);
     sqlite3_bind_int64(st, 5, now);
+    sqlite3_bind_text(st, 6, (scope && scope[0]) ? scope : "external", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 7, value ? value : "", -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) return -1;
     return sqlite3_changes(db->h) > 0 ? 1 : 0;
 }
 
-int frontier_pop_batch(ms_db_t *db, char urls[][1024], int depths[], int max) {
+int frontier_enqueue(ms_db_t *db, const char *url, int depth, double priority) {
+    return frontier_enqueue_scoped(db, url, depth, priority, "external", NULL);
+}
+
+int frontier_pop_batch(ms_db_t *db, char urls[][1024], int depths[],
+                       char scope_out[][16], char value_out[][256],
+                       const char *owner, int max) {
     if (!db || !urls || max <= 0) return 0;
     sqlite3_stmt *st = NULL;
     long long now = (long long)time(NULL);
+    long long lease = now + 300;
+    const char *ow = (owner && owner[0]) ? owner : "anon";
+    /* Atomic claim: SELECT pending + mark active inside one write transaction so
+       two processes cannot claim the same row. The claim takes a durable lease. */
+    if (exec(db->h, "BEGIN IMMEDIATE;") != 0) return 0;
     if (sqlite3_prepare_v2(db->h,
-        "SELECT id,url,depth FROM frontier WHERE state=0"
+        "SELECT id,url,depth,scope,scope_value FROM frontier WHERE state=0"
         " ORDER BY depth ASC, priority DESC, enqueued_at ASC LIMIT ?",
-        -1, &st, NULL) != SQLITE_OK) return 0;
+        -1, &st, NULL) != SQLITE_OK) { exec(db->h, "ROLLBACK;"); return 0; }
     sqlite3_bind_int(st, 1, max);
     int n = 0;
     while (n < max && sqlite3_step(st) == SQLITE_ROW) {
         long long id = sqlite3_column_int64(st, 0);
         const char *u = (const char *)sqlite3_column_text(st, 1);
         int d = sqlite3_column_int(st, 2);
+        const char *sc = (const char *)sqlite3_column_text(st, 3);
+        const char *vl = (const char *)sqlite3_column_text(st, 4);
         snprintf(urls[n], 1024, "%s", u ? u : "");
         if (depths) depths[n] = d;
+        if (scope_out) snprintf(scope_out[n], 16, "%s", sc ? sc : "external");
+        if (value_out) snprintf(value_out[n], 256, "%s", vl ? vl : "");
         sqlite3_stmt *u2 = NULL;
         if (sqlite3_prepare_v2(db->h,
-            "UPDATE frontier SET state=1,updated_at=? WHERE id=?", -1, &u2, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(u2, 1, now);
-            sqlite3_bind_int64(u2, 2, id);
+            "UPDATE frontier SET state=1,owner=?,lease_until=?,updated_at=? WHERE id=?",
+            -1, &u2, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(u2, 1, ow, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(u2, 2, lease);
+            sqlite3_bind_int64(u2, 3, now);
+            sqlite3_bind_int64(u2, 4, id);
             sqlite3_step(u2);
             sqlite3_finalize(u2);
         }
         n++;
     }
     sqlite3_finalize(st);
+    exec(db->h, "COMMIT;");
     return n;
 }
 
-int frontier_set_state(ms_db_t *db, const char *url, int state, const char *err) {
-    if (!db || !url) return -1;
+int frontier_touch(ms_db_t *db, const char *url, const char *owner) {
+    if (!db || !url || !owner) return -1;
     sqlite3_stmt *st = NULL;
     long long now = (long long)time(NULL);
     if (sqlite3_prepare_v2(db->h,
+        "UPDATE frontier SET lease_until=?,updated_at=? WHERE url=? AND owner=? AND state=1",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, now + 300);
+    sqlite3_bind_int64(st, 2, now);
+    sqlite3_bind_text(st, 3, url, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 4, owner, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h);
+}
+
+int frontier_attempts(ms_db_t *db, const char *url) {
+    if (!db || !url) return 0;
+    sqlite3_stmt *st = NULL;
+    int a = 0;
+    if (sqlite3_prepare_v2(db->h, "SELECT attempts FROM frontier WHERE url=?",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, url, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) a = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    return a;
+}
+
+int frontier_set_state(ms_db_t *db, const char *url, int state, const char *err,
+                       const char *owner) {
+    if (!db || !url) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    /* Owner-guarded: only a row this owner still holds is transitioned. On
+       success (state=2) the attempt counter resets; on failure (state=3) it
+       increments. Terminal states release the lease. */
+    if (sqlite3_prepare_v2(db->h,
         "UPDATE frontier SET state=?1, last_error=?2, updated_at=?3,"
-        " attempts=attempts+?4 WHERE url=?5",
+        " owner=NULL, lease_until=0,"
+        " attempts=CASE ?4 WHEN 1 THEN attempts+1 WHEN -1 THEN 0 ELSE attempts END"
+        " WHERE url=?5 AND owner=?6",
         -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_int(st, 1, state);
     sqlite3_bind_text(st, 2, err ? err : "", -1, SQLITE_STATIC);
     sqlite3_bind_int64(st, 3, now);
-    sqlite3_bind_int(st, 4, state == 3 ? 1 : 0);
+    sqlite3_bind_int(st, 4, state == 3 ? 1 : (state == 2 ? -1 : 0));
     sqlite3_bind_text(st, 5, url, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 6, owner ? owner : "", -1, SQLITE_STATIC);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
-    return rc == SQLITE_DONE ? 0 : -1;
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h);
+}
+
+int frontier_release_owned(ms_db_t *db, const char *owner) {
+    if (!db || !owner) return -1;
+    sqlite3_stmt *st = NULL;
+    long long now = (long long)time(NULL);
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE frontier SET state=0,owner=NULL,lease_until=0,updated_at=? "
+        "WHERE state=1 AND owner=?",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, now);
+    sqlite3_bind_text(st, 2, owner, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h);
 }
 
 int frontier_reset_active(ms_db_t *db) {
     if (!db) return -1;
     sqlite3_stmt *st = NULL;
+    /* Reclaim only expired leases; never reset a live worker's fresh claims. */
     long long now = (long long)time(NULL);
     if (sqlite3_prepare_v2(db->h,
-        "UPDATE frontier SET state=0,updated_at=? WHERE state=1", -1, &st, NULL) != SQLITE_OK)
+        "UPDATE frontier SET state=0,owner=NULL,lease_until=0,updated_at=? "
+        "WHERE state=1 AND lease_until < ?",
+        -1, &st, NULL) != SQLITE_OK)
         return -1;
     sqlite3_bind_int64(st, 1, now);
+    sqlite3_bind_int64(st, 2, now);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     if (rc != SQLITE_DONE) return -1;
@@ -749,7 +873,7 @@ int frontier_enqueue_due(ms_db_t *db) {
     long long now = (long long)time(NULL);
     if (sqlite3_prepare_v2(db->h,
         "UPDATE frontier SET state=0, updated_at=?1 "
-        "WHERE state=2 AND next_crawl_at>0 AND next_crawl_at<=?1",
+        "WHERE state IN (2,3) AND next_crawl_at>0 AND next_crawl_at<=?1",
         -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_int64(st, 1, now);
     int rc = sqlite3_step(st);
@@ -815,6 +939,20 @@ int host_state_set(ms_db_t *db, const char *host, int delay_ms,
     rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int host_state_reset_stale(ms_db_t *db) {
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    long long cutoff = (long long)time(NULL) - 300;
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE crawl_host_state SET in_flight=0 WHERE in_flight>0 AND last_request_at < ?",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, cutoff);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h);
 }
 
 /* ---- robots cache ---- */
@@ -905,6 +1043,75 @@ int crawl_run_finish(ms_db_t *db, long long id, int pages, int added,
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int crawl_run_mark_interrupted(ms_db_t *db) {
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    long long cutoff = (long long)time(NULL) - 300;
+    if (sqlite3_prepare_v2(db->h,
+        "UPDATE crawl_run SET status='interrupted',finished_at=? "
+        "WHERE status='running' AND started_at < ?",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, (long long)time(NULL));
+    sqlite3_bind_int64(st, 2, cutoff);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h);
+}
+
+/* ---- evidence & knowledge (v11) ---- */
+
+int page_snapshot_insert(sqlite3 *db, long long page_id, const char *content_hash,
+                         int extraction_version, const char *note) {
+    if (!db || page_id <= 0) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+        "INSERT INTO page_snapshot(page_id,fetched_at,content_hash,extraction_version,note)"
+        " VALUES(?,?,?,?,?)", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, page_id);
+    sqlite3_bind_int64(st, 2, (long long)time(NULL));
+    sqlite3_bind_text(st, 3, content_hash ? content_hash : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 4, extraction_version);
+    sqlite3_bind_text(st, 5, note ? note : "", -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? (int)sqlite3_last_insert_rowid(db) : -1;
+}
+
+int evidence_link(sqlite3 *db, long long claim_id, const char *relation,
+                  long long target_claim_id, long long source_id, double weight) {
+    if (!db || claim_id <= 0 || !relation) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+        "INSERT INTO evidence(claim_id,relation,target_claim_id,source_id,weight,created_at)"
+        " VALUES(?,?,?,?,?,?)", -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int64(st, 1, claim_id);
+    sqlite3_bind_text(st, 2, relation, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 3, target_claim_id);
+    sqlite3_bind_int64(st, 4, source_id);
+    sqlite3_bind_double(st, 5, weight);
+    sqlite3_bind_int64(st, 6, (long long)time(NULL));
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? (int)sqlite3_last_insert_rowid(db) : -1;
+}
+
+int source_set_lineage(sqlite3 *db, long long source_id, const char *publisher,
+                       const char *ownership_group, const char *original_url) {
+    if (!db || source_id <= 0) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+        "UPDATE source SET publisher=?,ownership_group=?,original_url=? WHERE id=?",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, publisher ? publisher : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, ownership_group ? ownership_group : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, original_url ? original_url : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 4, source_id);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? sqlite3_changes(db) : -1;
 }
 
 /* ---- source registry (v6) ---- */

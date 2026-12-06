@@ -5,6 +5,7 @@
 #include "db.h"
 #include "collections.h"
 #include "dedup.h"
+#include "evidence.h"
 #include "url.h"
 #include "ms_compat.h"
 #include <curl/curl.h>
@@ -17,7 +18,17 @@
 #ifndef _WIN32
 #include <pthread.h>
 #include <unistd.h>
+#else
+#include <process.h>
 #endif
+
+static long ms_getpid(void) {
+#ifdef _WIN32
+    return (long)_getpid();
+#else
+    return (long)getpid();
+#endif
+}
 
 #ifdef _WIN32
 typedef int ms_mutex_t;
@@ -74,42 +85,6 @@ static void first_seg(const char *path, char *out, size_t osz) {
     }
 }
 
-/* Minimal public-suffix fallback (used when libpsl is unavailable). */
-static const char *MULTI_SUFFIX[] = {
-    "co.uk","org.uk","ac.uk","gov.uk","com.au","net.au","org.au","co.jp","co.nz",
-    "co.za","com.br","com.cn","com.mx","co.in","co.kr","com.sg","com.hk", NULL
-};
-
-static void registrable_domain(const char *host, char *out, size_t osz) {
-#ifdef HAVE_LIBPSL
-    const char *d = psl_registrable_domain(host);
-    snprintf(out, osz, "%s", (d && d[0]) ? d : host);
-#else
-    const char *dot1 = strrchr(host, '.');
-    if (!dot1) { snprintf(out, osz, "%s", host); return; }
-    const char *dot2 = dot1 > host ? strrchr(host, '.') : NULL;
-    /* find start of the label before the last dot */
-    const char *label_start = dot1;
-    while (label_start > host && label_start[-1] != '.') label_start--;
-    if (dot2 && label_start > host) {
-        /* candidate two-label suffix = label_start..end */
-        for (int i = 0; MULTI_SUFFIX[i]; i++) {
-            size_t sl = strlen(MULTI_SUFFIX[i]);
-            if (strlen(label_start) == sl && strcasecmp(label_start, MULTI_SUFFIX[i]) == 0) {
-                /* need three labels: find the dot before label_start */
-                const char *dot3 = NULL;
-                for (const char *q = label_start - 1; q >= host; q--) {
-                    if (*q == '.') { dot3 = q; break; }
-                }
-                if (dot3) label_start = dot3 + 1;
-                break;
-            }
-        }
-    }
-    snprintf(out, osz, "%s", label_start);
-#endif
-}
-
 /* ---------- shared crawl state ---------- */
 
 typedef struct {
@@ -123,6 +98,10 @@ typedef struct {
     long long last_progress_ms;
     long long run_id;
     int max_pages_hit;
+    int claimed;
+    int budget_hit;
+    long long total_bytes;
+    char owner[64];
     ms_mutex_t dbmu;
     volatile int *cancel;
     crawl_progress_fn2 progress;
@@ -144,15 +123,20 @@ static void emit_progress(crawl_shared_t *s, const char *cur) {
     s->progress(&p, s->pctx);
 }
 
-static int in_scope(crawl_shared_t *s, const char *host) {
-    if (s->cfg.allow_external) return 1;
-    if (s->cfg.scope && strcmp(s->cfg.scope, "domain") == 0) {
+/* Scope check for a frontier entry. `scope` is the entry's own persisted scope:
+   "external" (any host), "host" (exact host), or "domain" (registrable domain). */
+static int in_scope_entry(crawl_shared_t *s, const char *scope, const char *value,
+                          const char *host) {
+    (void)s;
+    if (!scope || !scope[0] || strcmp(scope, "external") == 0) return 1;
+    if (strcmp(scope, "domain") == 0) {
         char a[256], b[256];
-        registrable_domain(host, a, sizeof a);
-        registrable_domain(s->domain0, b, sizeof b);
+        url_registrable_domain(host, a, sizeof a);
+        url_registrable_domain(value ? value : "", b, sizeof b);
         return strcasecmp(a, b) == 0;
     }
-    return strcasecmp(host, s->host0) == 0;
+    /* default: host */
+    return value && value[0] && strcasecmp(host, value) == 0;
 }
 
 /* ---------- robots ---------- */
@@ -161,7 +145,10 @@ static int robots_check(crawl_shared_t *s, const char *host, const char *scheme,
                         const char *path) {
     char body[8192]; long long ts = 0;
     int r = robots_cache_get(s->db, host, body, sizeof body, &ts);
-    if (r == 0) {
+    long long now = (long long)time(NULL);
+    /* Reuse a cached copy only while it is fresh (24h TTL). */
+    int fresh = (r == 1) && (now - ts <= 86400);
+    if (!fresh) {
         char rb[2048];
         snprintf(rb, sizeof rb, "%s://%s/robots.txt", scheme, host);
         fetch_result_t rr; char e[128] = {0};
@@ -188,6 +175,9 @@ static int robots_check(crawl_shared_t *s, const char *host, const char *scheme,
 
 /* ---------- host politeness (polling, ???1 in-flight per host) ---------- */
 
+/* Persisted wall-clock milliseconds (survive reboot; monotonic only for elapsed). */
+static long long wall_ms(void) { return (long long)time(NULL) * 1000; }
+
 static void host_acquire(crawl_shared_t *s, const char *host) {
     ms_mutex_lock(&s->dbmu);
     for (;;) {
@@ -195,7 +185,7 @@ static void host_acquire(crawl_shared_t *s, const char *host) {
         int delay = 0, infl = 0; long long last = 0;
         host_state_get(s->db, host, &delay, &last, &infl);
         if (delay <= 0) delay = s->cfg.delay_ms > 0 ? s->cfg.delay_ms : 1000;
-        long long now = now_ms();
+        long long now = wall_ms();
         long long wait = last + delay - now;
         if (infl == 0 && wait <= 0) {
             host_state_set(s->db, host, delay, now, 1);
@@ -214,7 +204,7 @@ static void host_release(crawl_shared_t *s, const char *host) {
     ms_mutex_lock(&s->dbmu);
     int delay = 0, infl = 0; long long last = 0;
     host_state_get(s->db, host, &delay, &last, &infl);
-    host_state_set(s->db, host, delay, now_ms(), infl > 0 ? infl - 1 : 0);
+    host_state_set(s->db, host, delay, wall_ms(), infl > 0 ? infl - 1 : 0);
     if (s->in_flight > 0) s->in_flight--;
     ms_mutex_unlock(&s->dbmu);
 }
@@ -260,7 +250,7 @@ static long edge_inbound(ms_db_t *db, const char *url) {
 
 static void mark(crawl_shared_t *s, const char *url, int state, const char *err) {
     ms_mutex_lock(&s->dbmu);
-    frontier_set_state(s->db, url, state, err);
+    frontier_set_state(s->db, url, state, err, s->owner);
     s->total++;
     ms_mutex_unlock(&s->dbmu);
     emit_progress(s, url);
@@ -300,10 +290,11 @@ static void read_page_validators(sqlite3 *h, const char *url, char *etag, size_t
     }
 }
 
-static void process_url(crawl_shared_t *s, const char *url, int depth) {
+static void process_url(crawl_shared_t *s, const char *url, int depth,
+                        const char *scope, const char *value, const char *owner) {
     urlparts_t up; parse_url(url, &up);
 
-    if (!in_scope(s, up.host)) { mark(s, url, 4, "out of scope"); return; }
+    if (!in_scope_entry(s, scope, value, up.host)) { mark(s, url, 4, "out of scope"); return; }
     if (!robots_check(s, up.host, up.scheme, up.path)) { mark(s, url, 4, "robots disallowed"); return; }
 
     fetch_result_t fr; char e[256] = {0};
@@ -312,12 +303,27 @@ static void process_url(crawl_shared_t *s, const char *url, int depth) {
     char etag[256] = {0}, lm[64] = {0};
     read_page_validators(db_handle(s->db), url, etag, sizeof etag, lm, sizeof lm);
     for (;;) {
+        /* Renew the lease; if it was lost/reclaimed, do not fetch or mark. */
+        if (!frontier_touch(s->db, url, owner)) return;
         host_acquire(s, up.host);
         f = fetch_url_cond(url, etag, lm, &fr, 15000, maxb, s->cancel, e, sizeof e);
         host_release(s, up.host);
         if (f == 0) break;
         attempt++;
-        if (attempt >= 3 || (s->cancel && *s->cancel)) { mark(s, url, 3, e); return; }
+        if (attempt >= 3 || (s->cancel && *s->cancel)) {
+            mark(s, url, 3, e);
+            /* Retry scheduling with exponential backoff (0 = exhausted). */
+            int a = frontier_attempts(s->db, url);
+            long long next = 0;
+            if (a > 0 && a < 5) {
+                long long base = 60, cap = 3600;
+                long long back = base;
+                for (int i = 1; i < a; i++) { back *= 2; if (back > cap) { back = cap; break; } }
+                next = (long long)time(NULL) + back;
+            }
+            frontier_set_next_crawl(s->db, url, next);
+            return;
+        }
         ms_sleep(1000 * attempt); /* linear backoff 1s, 2s */
     }
 
@@ -376,6 +382,8 @@ static void process_url(crawl_shared_t *s, const char *url, int depth) {
                 dedup_record(db_handle(s->db), page_id, textbuf);
                 dedup_strip_boilerplate(db_handle(s->db), page_id, up.host, coll);
                 compact_raw_body(db_handle(s->db), page_id);
+                page_snapshot_insert(db_handle(s->db), page_id, fr.content_hash, 1, NULL);
+                claims_extract_for_page(db_handle(s->db), page_id);
                 sqlite3_stmt *u2 = NULL;
                 if (sqlite3_prepare_v2(db_handle(s->db),
                     "UPDATE page SET etag=?, last_modified=? WHERE id=?", -1, &u2, NULL) == SQLITE_OK) {
@@ -389,6 +397,7 @@ static void process_url(crawl_shared_t *s, const char *url, int depth) {
             }
         } else s->skipped++;
     }
+    s->total_bytes += (long long)fr.body_len;
     ms_mutex_unlock(&s->dbmu);
 
     /* Enqueue same-scope links (surface-mode hosts stay shallow). */
@@ -398,18 +407,18 @@ static void process_url(crawl_shared_t *s, const char *url, int depth) {
         int nl = extract_links(page.final_url, links, 32);
         for (int i = 0; i < nl; i++) {
             char full[1024];
-            if (links[i][0] == '/') snprintf(full, sizeof full, "%s://%s%s", up.scheme, up.host, links[i]);
-            else snprintf(full, sizeof full, "%s", links[i]);
+            /* Resolve relative references against the page's final URL. */
+            if (url_resolve(page.final_url, links[i], full, sizeof full) != 0) continue;
             char fc[1024];
             if (url_canonicalize(full, fc, sizeof fc) != 0) continue;
             urlparts_t lf; parse_url(fc, &lf);
-            if (!in_scope(s, lf.host)) continue;
+            if (!in_scope_entry(s, scope, value, lf.host)) continue;
             ms_mutex_lock(&s->dbmu);
             registry_upsert(s->db, fc, lf.host, page.title, NULL, NULL, NULL, "crawl", depth + 1);
             edge_add(s->db, url, fc);
             long inbound = edge_inbound(s->db, fc);
             double prio = 1000.0 / (double)(depth + 1) + (double)inbound;
-            frontier_enqueue(s->db, fc, depth + 1, prio);
+            frontier_enqueue_scoped(s->db, fc, depth + 1, prio, scope, value);
             ms_mutex_unlock(&s->dbmu);
         }
     }
@@ -422,9 +431,9 @@ static void process_url(crawl_shared_t *s, const char *url, int depth) {
             char fc[1024];
             if (url_canonicalize(locs[i], fc, sizeof fc) != 0) continue;
             urlparts_t lf; parse_url(fc, &lf);
-            if (!in_scope(s, lf.host)) continue;
+            if (!in_scope_entry(s, scope, value, lf.host)) continue;
             ms_mutex_lock(&s->dbmu);
-            frontier_enqueue(s->db, fc, depth, 100000.0);
+            frontier_enqueue_scoped(s->db, fc, depth, 100000.0, scope, value);
             ms_mutex_unlock(&s->dbmu);
         }
     }
@@ -442,11 +451,22 @@ static void *worker_main(void *arg) {
     for (;;) {
         if (s->cancel && *s->cancel) break;
         char url[1024]; int depth = 0;
+        char scope[16] = {0}, value[256] = {0};
         ms_mutex_lock(&s->dbmu);
-        int got = frontier_pop_batch(s->db, &url, &depth, 1);
+        /* Enforce shared page / time / byte budgets across all workers. */
+        long long elapsed_s = (now_ms() - s->start_ms) / 1000;
+        if (s->claimed >= s->cfg.max_pages ||
+            (s->cfg.max_seconds > 0 && elapsed_s > s->cfg.max_seconds) ||
+            (s->cfg.max_bytes > 0 && s->total_bytes >= s->cfg.max_bytes)) {
+            s->budget_hit = 1;
+            ms_mutex_unlock(&s->dbmu);
+            break;
+        }
+        int got = frontier_pop_batch(s->db, &url, &depth, &scope, &value, s->owner, 1);
+        if (got > 0) s->claimed += got;
         ms_mutex_unlock(&s->dbmu);
         if (!got) break;
-        process_url(s, url, depth);
+        process_url(s, url, depth, scope, value, s->owner);
     }
     return NULL;
 }
@@ -461,12 +481,16 @@ static void cfg_defaults(crawl_cfg_t *c) {
     c->delay_ms = 1000;
     c->raw_max = 4u * 1024u * 1024u;
     c->scope = "host";
+    c->max_seconds = 0;
+    c->max_bytes = 0;
     const char *e;
     if ((e = getenv("MSEARCH_CRAWL_DEPTH")) && *e) c->max_depth = atoi(e);
     if ((e = getenv("MSEARCH_CRAWL_MAX_PAGES")) && *e) c->max_pages = atoi(e);
     if ((e = getenv("MSEARCH_CRAWL_WORKERS")) && *e) c->workers = atoi(e);
     if ((e = getenv("MSEARCH_CRAWL_DELAY_MS")) && *e) c->delay_ms = atoi(e);
     if ((e = getenv("MSEARCH_RAW_MAX_BYTES")) && *e) c->raw_max = (size_t)strtoull(e, NULL, 10);
+    if ((e = getenv("MSEARCH_CRAWL_MAX_SECONDS")) && *e) c->max_seconds = atoi(e);
+    if ((e = getenv("MSEARCH_CRAWL_MAX_BYTES")) && *e) c->max_bytes = (long long)strtoull(e, NULL, 10);
     if (c->workers < 1) c->workers = 1;
     if (c->max_pages < 1) c->max_pages = 1;
 }
@@ -493,6 +517,12 @@ static void run_pool(crawl_shared_t *s, int nthreads) {
 #endif
 }
 
+static long g_wc = 0;
+static void make_owner(char *out, size_t cap) {
+    unsigned long nonce = (unsigned long)time(NULL) ^ ((unsigned long)ms_getpid() << 16);
+    snprintf(out, cap, "%ld-%ld-%lx", ms_getpid(), g_wc++, nonce);
+}
+
 static int crawl_setup(const char *seed, const crawl_cfg_t *cfg, crawl_shared_t *s,
                        crawl_progress_fn2 on_progress, void *ctx,
                        volatile int *cancel, int enqueue_seed) {
@@ -502,12 +532,17 @@ static int crawl_setup(const char *seed, const crawl_cfg_t *cfg, crawl_shared_t 
     const char *mem = getenv("MSEARCH_MEMORY");
     ms_db_t *db = NULL;
     if (db_corpus_open_rw(mem && mem[0] ? mem : "memory.db", &db) != 0) return 1;
+    /* Crash recovery: reclaim expired leases, mark interrupted runs, reset stale
+       in-flight host counters. Stale-only so a live peer is never clobbered. */
     frontier_reset_active(db);
+    crawl_run_mark_interrupted(db);
+    host_state_reset_stale(db);
 
     memset(s, 0, sizeof *s);
     s->db = db; s->cfg = c; s->cancel = cancel;
     s->progress = on_progress; s->pctx = ctx;
     s->start_ms = now_ms();
+    make_owner(s->owner, sizeof s->owner);
     ms_mutex_init(&s->dbmu, NULL);
 
     char canon[1024];
@@ -516,11 +551,19 @@ static int crawl_setup(const char *seed, const crawl_cfg_t *cfg, crawl_shared_t 
         urlparts_t up; parse_url(canon, &up);
         snprintf(s->host0, sizeof s->host0, "%s", up.host);
         snprintf(s->scheme0, sizeof s->scheme0, "%s", up.scheme[0] ? up.scheme : "https");
-        registrable_domain(up.host, s->domain0, sizeof s->domain0);
+        url_registrable_domain(up.host, s->domain0, sizeof s->domain0);
         long long run_id = 0;
         crawl_run_start(db, canon, &run_id);
         s->run_id = run_id;
-        frontier_enqueue(db, canon, 0, 1000000.0);
+        { sqlite3_stmt *u = NULL;
+          if (sqlite3_prepare_v2(db_handle(db), "UPDATE crawl_run SET worker_id=? WHERE id=?", -1, &u, NULL) == SQLITE_OK) {
+              sqlite3_bind_text(u, 1, s->owner, -1, SQLITE_STATIC);
+              sqlite3_bind_int64(u, 2, run_id);
+              sqlite3_step(u); sqlite3_finalize(u);
+          } }
+        /* Seed entry carries the run's scope so drain preserves isolation. */
+        const char *scope_val = (strcmp(c.scope, "domain") == 0) ? s->domain0 : up.host;
+        frontier_enqueue_scoped(db, canon, 0, 1000000.0, c.scope, scope_val);
     }
     return 0;
 }
@@ -533,7 +576,9 @@ int crawl_site_ex(const char *seed, const crawl_cfg_t *cfg,
     if (crawl_setup(seed, cfg, &s, on_progress, ctx, cancel, 1) != 0) return 1;
     int nthreads = s.cfg.workers;
     run_pool(&s, nthreads);
-    const char *status = (s.cancel && *s.cancel) ? "cancelled" : "done";
+    frontier_release_owned(s.db, s.owner);
+    const char *status = (s.cancel && *s.cancel) ? "cancelled"
+                       : (s.budget_hit ? "budget_exhausted" : "done");
     crawl_run_finish(s.db, s.run_id, s.total, s.added, status);
     emit_progress(&s, NULL);
     ms_mutex_destroy(&s.dbmu);
@@ -547,6 +592,7 @@ int crawl_drain(const crawl_cfg_t *cfg, crawl_progress_fn2 on_progress, void *ct
     if (crawl_setup(NULL, cfg, &s, on_progress, ctx, cancel, 0) != 0) return 1;
     frontier_enqueue_due(s.db); /* freshness: re-enqueue due recrawls */
     run_pool(&s, s.cfg.workers);
+    frontier_release_owned(s.db, s.owner);
     emit_progress(&s, NULL);
     ms_mutex_destroy(&s.dbmu);
     db_close(s.db);

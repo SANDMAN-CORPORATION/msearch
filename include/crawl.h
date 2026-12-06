@@ -27,6 +27,8 @@ typedef struct {
     int         allow_external; /* cross-host crawling */
     int         skip_near_dup;  /* skip enqueue of near-duplicate URLs */
     const char *scope;          /* "host" (default) or "domain" (eTLD+1) */
+    int         max_seconds;    /* run time budget; 0 = unlimited (MSEARCH_CRAWL_MAX_SECONDS) */
+    long long   max_bytes;      /* run byte budget; 0 = unlimited (MSEARCH_CRAWL_MAX_BYTES) */
 } crawl_cfg_t;
 
 /* Crawl a site (scope-limited BFS) into the corpus. Returns 0 on success. */

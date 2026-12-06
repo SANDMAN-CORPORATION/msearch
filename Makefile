@@ -21,7 +21,7 @@ else
 LDLIBS += -pthread
 endif
 
-SRC := src/main.c src/agent.c src/protocol.c src/query.c src/rank.c \
+SRC := src/main.c src/agent.c src/agent_cap.c src/protocol.c src/query.c src/rank.c \
        src/db.c src/search.c src/search_brave.c src/search_searxng.c \
        src/search_host.c src/search_native.c src/search_ddg.c src/url.c src/cli.c \
        src/ms_log.c src/fetch/ssrf.c src/fetch/transport.c src/fetch/robots.c \
@@ -72,13 +72,21 @@ tests/test_seeds:        tests/test_seeds.c        $(TESTOBJ)
 tests/test_ds:           tests/test_ds.c           $(TESTOBJ)
 tests/test_ingest:       tests/test_ingest.c       $(TESTOBJ)
 tests/test_dedup:        tests/test_dedup.c        $(TESTOBJ)
+tests/test_evidence:     tests/test_evidence.c     $(TESTOBJ)
+tests/test_agent_cap:    tests/test_agent_cap.c    $(TESTOBJ)
+tests/test_redirect:     tests/test_redirect.c     $(TESTOBJ)
+tests/test_http:         tests/test_http.c         $(TESTOBJ)
+tests/test_robots:       tests/test_robots.c       $(TESTOBJ)
+tests/test_domain:       tests/test_domain.c       $(TESTOBJ)
+tests/test_native_coll:  tests/test_native_coll.c  $(TESTOBJ)
 
 tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_agent tests/test_native_filter tests/test_extract tests/test_m34 \
       tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide \
       tests/test_registry tests/test_relevance tests/test_intensity \
       tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
-      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup:
+      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup \
+      tests/test_evidence tests/test_agent_cap tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll:
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
@@ -86,14 +94,16 @@ test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_chart tests/test_migrate tests/test_frontier tests/test_guide \
       tests/test_registry tests/test_relevance tests/test_intensity \
       tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
-      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup
+      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup \
+      tests/test_evidence tests/test_agent_cap tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll
 	@for t in tests/test_m0 tests/test_provider tests/test_url tests/test_db \
 	          tests/test_agent tests/test_native_filter tests/test_extract \
 	          tests/test_m34 tests/test_chart tests/test_migrate \
 	          tests/test_frontier tests/test_guide tests/test_registry \
 	          tests/test_relevance tests/test_intensity \
 	          tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
-	          tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup; do \
+	          tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup \
+	          tests/test_evidence tests/test_agent_cap tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll; do \
 	  echo "== $$t"; ./$$t || exit 1; done
 
 test-live: msearch
@@ -111,6 +121,8 @@ clean:
 	      tests/test_relevance tests/test_intensity \
 	      tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
 	      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup \
+	      tests/test_evidence tests/test_agent_cap \
+	      tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll \
 	      g0_capability.db tests/g0_capability.db \
 	      g0_scale_*.db g0_scale_*.db-journal
 

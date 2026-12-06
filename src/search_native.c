@@ -100,12 +100,19 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
     char sql[2048];
     /* FTS5 quirk: the table may be schema-qualified in FROM, but MATCH and
        bm25() must use the bare (unqualified) FTS table name.
-       Collection scoping: only pages labeled in the active collection. */
+       Collection + boilerplate scoping happen INSIDE the candidate CTE so the
+       LIMIT applies after restriction (not before). */
     snprintf(sql, sizeof sql,
         "WITH cand AS ("
-        "  SELECT rowid AS rid FROM %spassage_fts "
+        "  SELECT passage_fts.rowid AS rid "
+        "  FROM %spassage_fts "
+        "  JOIN %spassage p ON p.id = passage_fts.rowid "
         "  WHERE passage_fts MATCH ? "
-        "  ORDER BY bm25(passage_fts) ASC, rowid ASC "
+        "    AND p.boilerplate = 0 "
+        "    AND EXISTS (SELECT 1 FROM %spage_collection pc "
+        "      JOIN %scollection c2 ON c2.id = pc.collection_id "
+        "      WHERE pc.page_id = p.page_id AND c2.name = ?) "
+        "  ORDER BY bm25(passage_fts) ASC, passage_fts.rowid ASC "
         "  LIMIT ?"
         ") "
         "SELECT c.rid, p.id, pg.id, p.text, pg.final_url, pg.title, d.host "
@@ -114,11 +121,8 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
         "JOIN %spage pg ON pg.id = p.page_id "
         "JOIN %slink l ON l.id = pg.link_id "
         "JOIN %ssource s ON s.id = l.source_id "
-        "JOIN %sdomain d ON d.id = s.domain_id "
-        "WHERE EXISTS (SELECT 1 FROM %spage_collection pc "
-        "  JOIN %scollection c2 ON c2.id = pc.collection_id "
-        "  WHERE pc.page_id = pg.id AND c2.name = ?)",
-        pre, pre, pre, pre, pre, pre, pre, pre);
+        "JOIN %sdomain d ON d.id = s.domain_id ",
+        pre, pre, pre, pre, pre, pre, pre, pre, pre);
 
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) != SQLITE_OK) {
@@ -126,8 +130,8 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
         return -1;
     }
     sqlite3_bind_text(st, 1, match, -1, SQLITE_STATIC);
-    sqlite3_bind_int(st, 2, fetch_limit);
-    sqlite3_bind_text(st, 3, coll, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, coll, -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 3, fetch_limit);
 
     int rank = 0;
     int rc = 0;

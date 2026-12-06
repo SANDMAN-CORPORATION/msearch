@@ -75,14 +75,30 @@ int  meta_get(sqlite3 *h, const char *key, char *out, size_t cap);
 int  meta_set(sqlite3 *h, const char *key, const char *val);
 
 /* ---- crawl frontier ---- */
-/* Insert a pending URL. Returns 1 if newly inserted, 0 if already known, -1 on error. */
+/* Insert a pending URL. Returns 1 if newly inserted, 0 if already known, -1 on error.
+   `scope`/`value` persist the entry's crawl scope ("external"|"host"|"domain"). */
+int  frontier_enqueue_scoped(ms_db_t *db, const char *url, int depth, double priority,
+                             const char *scope, const char *value);
+/* Backwards-compatible wrapper: scope defaults to "external". */
 int  frontier_enqueue(ms_db_t *db, const char *url, int depth, double priority);
-/* Pop up to max pending URLs (oldest first), mark them active. Returns count. */
-int  frontier_pop_batch(ms_db_t *db, char urls[][1024], int depths[], int max);
-/* Set a URL's state (0=pending,1=active,2=done,3=failed,4=skipped). */
-int  frontier_set_state(ms_db_t *db, const char *url, int state, const char *err);
-/* Reset stale active -> pending (run on startup). Returns rows changed. */
+/* Pop up to max pending URLs (oldest first), mark them active, and copy each
+   entry's scope/value. `owner` takes a durable lease on each claimed row.
+   Returns count. */
+int  frontier_pop_batch(ms_db_t *db, char urls[][1024], int depths[],
+                        char scope_out[][16], char value_out[][256],
+                        const char *owner, int max);
+/* Renew the lease on a row this owner still holds. Returns rows affected (0 = lost). */
+int  frontier_touch(ms_db_t *db, const char *url, const char *owner);
+/* Set a URL's state (0=pending,1=active,2=done,3=failed,4=skipped). Owner-guarded:
+   only a row still owned by `owner` is updated. Returns rows changed. */
+int  frontier_set_state(ms_db_t *db, const char *url, int state, const char *err,
+                        const char *owner);
+/* Attempts counter for a URL (for retry backoff). */
+int  frontier_attempts(ms_db_t *db, const char *url);
+/* Reset stale active -> pending (lease expired). Returns rows changed. */
 int  frontier_reset_active(ms_db_t *db);
+/* Return rows still held by `owner` to pending (clean shutdown). Returns rows changed. */
+int  frontier_release_owned(ms_db_t *db, const char *owner);
 /* Count URLs in a given state. */
 int frontier_count_state(ms_db_t *db, int state);
 /* Set the next crawl time (epoch seconds) for a URL (freshness scheduling). */
@@ -95,6 +111,8 @@ int  host_state_get(ms_db_t *db, const char *host, int *delay_ms,
                     long long *last_request, int *in_flight);
 int  host_state_set(ms_db_t *db, const char *host, int delay_ms,
                     long long last_request, int in_flight);
+/* Reset stale in-flight counters (crash left them > 0). Returns rows changed. */
+int  host_state_reset_stale(ms_db_t *db);
 
 /* ---- robots cache ---- */
 /* Returns 1 if a cached body was copied, 0 if absent, -1 on error. */
@@ -110,6 +128,8 @@ int  edge_add(ms_db_t *db, const char *src_url, const char *dst_url);
 int  crawl_run_start(ms_db_t *db, const char *seed, long long *out_id);
 int  crawl_run_finish(ms_db_t *db, long long id, int pages, int added,
                       const char *status);
+/* Mark leftover 'running' runs (older than the lease window) as 'interrupted'. */
+int  crawl_run_mark_interrupted(ms_db_t *db);
 
 /* ---- source registry (v6) ---- */
 typedef struct {

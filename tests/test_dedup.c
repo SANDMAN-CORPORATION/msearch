@@ -1,5 +1,6 @@
 #include "db.h"
 #include "dedup.h"
+#include "collections.h"
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +8,16 @@
 
 static int fails = 0;
 #define CK(c, m) do { if (!(c)) { printf("FAIL: %s\n", m); fails++; } } while (0)
+
+static long qcount(sqlite3 *h, const char *sql) {
+    sqlite3_stmt *st = NULL;
+    long c = -1;
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) c = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
+    return c;
+}
 
 int main(void) {
     const char *p = "msearch_test_dedup.db";
@@ -38,6 +49,39 @@ int main(void) {
     dedup_record(h, pid, "wasi component model example passage");
     CK(dedup_check(h, "wasi component model example passage", "example.com", "default") == 1, "near-dup detected");
     CK(dedup_check(h, "completely different topic entirely", "example.com", "default") == 0, "new content kept");
+
+    /* Short docs (1-4 tokens) must get distinct MinHash signatures. */
+    unsigned int *s1 = NULL, *s2 = NULL;
+    int n1 = minhash_signature("alpha beta gamma", &s1, 64);
+    int n2 = minhash_signature("delta epsilon zeta", &s2, 64);
+    CK(n1 == 64 && n2 == 64, "short sig length");
+    CK(n1 > 0 && n2 > 0 && memcmp(s1, s2, (size_t)n1 * sizeof(unsigned int)) != 0,
+       "unrelated short docs differ");
+    free(s1); free(s2);
+
+    /* Boilerplate is flagged (boilerplate=1), never deleted. */
+    const char *shared = "this is a repeated boilerplate passage shared across pages";
+    long long bpids[3];
+    for (int i = 0; i < 3; i++) {
+        corpus_page_t bp; memset(&bp, 0, sizeof bp);
+        char url[64]; snprintf(url, sizeof url, "https://boiler.test/%d", i);
+        bp.canonical_url = url; bp.final_url = url; bp.title = "B";
+        bp.status_code = 200; bp.content_type = "text/html";
+        bp.bytes = 10; bp.content_hash = "h"; bp.host = "boiler.test"; bp.path_key = "p";
+        const char *bps[] = { shared };
+        bp.passages = bps; bp.passage_count = 1;
+        CK(db_acquire_page(db, &bp, &bpids[i]) == 0, "boilerplate acquire");
+        collection_label(h, bpids[i], "default");
+    }
+    dedup_strip_boilerplate(h, bpids[2], "boiler.test", "default");
+    long still = qcount(h, "SELECT COUNT(*) FROM passage p JOIN page pg ON pg.id=p.page_id "
+                           "JOIN link l ON l.id=pg.link_id "
+                           "WHERE l.canonical_url='https://boiler.test/2'");
+    CK(still == 1, "boilerplate passage retained (not deleted)");
+    long flagged = qcount(h, "SELECT COUNT(*) FROM passage p JOIN page pg ON pg.id=p.page_id "
+                             "JOIN link l ON l.id=pg.link_id "
+                             "WHERE l.canonical_url='https://boiler.test/2' AND p.boilerplate=1");
+    CK(flagged == 1, "boilerplate passage flagged");
 
     db_close(db);
     remove(p);

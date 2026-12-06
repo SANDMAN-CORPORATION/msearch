@@ -59,6 +59,11 @@ void fetch_result_free(fetch_result_t *r);
 /* SSRF: returns 0 if host resolves only to public addresses, -1 otherwise. */
 int ssrf_host_allowed(const char *host, char *err, size_t errsz);
 
+/* Redirect policy (pure): 0 if a redirect hop is allowed (same-host, http(s),
+   count remaining), -1 otherwise. Used by the fetch loop and unit tests. */
+int redirect_policy_check(const char *orig_host, const char *scheme, const char *host,
+                          int redirects_left, char *err, size_t errsz);
+
 /* robots.txt: 1 if path allowed for UA, 0 if disallowed. */
 int robots_allowed(const char *robots, const char *path, const char *ua);
 

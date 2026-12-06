@@ -7,16 +7,23 @@
 #include "intensity.h"
 #include "ms_compat.h"
 #include "ms_log.h"
+#include "jsmn.h"
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <signal.h>
+#include <time.h>
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_int(int s) { (void)s; g_stop = 1; }
 
 typedef struct { int fd; } resp_ctx_t;
+
+#define MAX_REQ    65536
+#define MAX_HEADER 16384
+#define MAX_BODY   65536
 
 static int http_emit(void *ctx, const agent_event_t *ev) {
     resp_ctx_t *r = ctx;
@@ -28,57 +35,163 @@ static int http_emit(void *ctx, const agent_event_t *ev) {
     return 0;
 }
 
-/* Minimal JSON string/number field extraction (no full parser needed). */
-static void jstr(const char *js, const char *k, char *out, size_t cap) {
+/* ---------- bounded request framing ---------- */
+
+static const char *find_ci(const char *hay, const char *needle) {
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (hay[i] && needle[i] &&
+               tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) i++;
+        if (!needle[i]) return hay;
+    }
+    return NULL;
+}
+
+/* Reads one request into `req` (cap bytes). Fills method/path/query and points
+   *body at the body within req. Returns 0 ok, -1 malformed, -2 too large. */
+int read_request(int fd, char *req, size_t cap,
+                 char *method, size_t mcap, char *path, size_t pcap,
+                 char *query, size_t qcap, char **body, size_t *body_len) {
+    size_t n = 0;
+    while (n < cap - 1) {
+        ssize_t r = read(fd, req + n, cap - 1 - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+        req[n] = 0;
+        if (strstr(req, "\r\n\r\n")) break;
+        if (n >= MAX_HEADER) return -2;
+    }
+    req[n] = 0;
+    char *hdr_end = strstr(req, "\r\n\r\n");
+    if (!hdr_end) return (n >= cap - 1) ? -2 : -1;
+    size_t hdr_len = (size_t)(hdr_end - req);
+
+    char *sp = strchr(req, ' ');
+    if (!sp) return -1;
+    size_t ml = (size_t)(sp - req);
+    if (ml >= mcap) ml = mcap - 1;
+    memcpy(method, req, ml); method[ml] = 0;
+
+    char *path_start = sp + 1;
+    char *pend = strchr(path_start, ' ');
+    if (!pend) return -1;
+    size_t pl = (size_t)(pend - path_start);
+    if (pl >= pcap) pl = pcap - 1;
+    memcpy(path, path_start, pl); path[pl] = 0;
+
+    query[0] = 0;
+    char *q = strchr(path, '?');
+    if (q) {
+        *q = 0;
+        size_t ql = strlen(q + 1);
+        if (ql >= qcap) ql = qcap - 1;
+        memcpy(query, q + 1, ql); query[ql] = 0;
+    }
+
+    long content_len = 0;
+    const char *cl = find_ci(req, "content-length:");
+    if (cl) content_len = strtol(cl + 15, NULL, 10);
+    if (content_len < 0) content_len = 0;
+    if (content_len > MAX_BODY) return -2;
+
+    size_t body_start = hdr_len + 4;
+    size_t have = (n > body_start) ? n - body_start : 0;
+    while (have < (size_t)content_len && n < cap - 1) {
+        ssize_t r = read(fd, req + n, cap - 1 - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+        have = (n > body_start) ? n - body_start : 0;
+    }
+    req[n] = 0;
+    if (have < (size_t)content_len) return -1;
+    *body = req + body_start;
+    *body_len = (size_t)content_len;
+    return 0;
+}
+
+/* ---------- minimal top-level JSON field extraction (jsmn) ---------- */
+
+int jget(const char *js, size_t len, const char *key, char *out, size_t cap) {
     out[0] = 0;
-    char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", k);
-    const char *p = strstr(js, pat);
-    if (!p) return;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return;
-    p++;
-    while (*p == ' ' || *p == ':') p++;
-    if (*p != '"') return;
-    p++;
-    size_t j = 0;
-    for (; *p && j + 1 < cap; p++) {
-        if (*p == '\\' && p[1]) { p++; out[j++] = *p; continue; }
-        if (*p == '"') break;
-        out[j++] = *p;
+    jsmn_parser pr;
+    jsmn_init(&pr);
+    int n = jsmn_parse(&pr, js, len, NULL, 0);
+    if (n <= 0) return 0;
+    jsmntok_t *toks = calloc((size_t)n, sizeof *toks);
+    if (!toks) return 0;
+    jsmn_init(&pr);
+    if (jsmn_parse(&pr, js, len, toks, (unsigned int)n) <= 0) { free(toks); return 0; }
+    int found = 0;
+    if (toks[0].type == JSMN_OBJECT) {
+        int i = 1, end = 1 + toks[0].size;
+        size_t klen = strlen(key);
+        while (i + 1 < end && i + 1 < n) {
+            jsmntok_t *k = &toks[i], *v = &toks[i + 1];
+            i += 2;
+            if (v->type == JSMN_OBJECT || v->type == JSMN_ARRAY) i += v->size;
+            if (k->type == JSMN_STRING && (size_t)(k->end - k->start) == klen &&
+                strncmp(js + k->start, key, klen) == 0) {
+                if (v->type == JSMN_STRING || v->type == JSMN_PRIMITIVE) {
+                    size_t vl = (size_t)(v->end - v->start);
+                    if (vl >= cap) vl = cap - 1;
+                    memcpy(out, js + v->start, vl);
+                    out[vl] = 0;
+                    found = 1;
+                }
+                break;
+            }
+        }
     }
-    out[j] = 0;
+    free(toks);
+    return found;
 }
 
-static long jnum(const char *js, const char *k, long dflt) {
-    char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", k);
-    const char *p = strstr(js, pat);
-    if (!p) return dflt;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return dflt;
-    p++;
-    while (*p == ' ' || *p == ':') p++;
-    return strtol(p, NULL, 10);
+static long jget_long(const char *js, size_t len, const char *key, long dflt) {
+    char b[64];
+    if (!jget(js, len, key, b, sizeof b) || !b[0]) return dflt;
+    return strtol(b, NULL, 10);
 }
 
-static void handle_crawl_post(int fd, const char *mem_path, const char *body) {
-    char url[1024] = {0};
-    jstr(body, "url", url, sizeof url);
-    if (!url[0]) {
-        write(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n"
-                  "{\"ok\":false,\"error\":\"missing url\"}", 80);
-        return;
+/* ---------- JSON string escaping ---------- */
+
+static void json_escape(const char *src, char *out, size_t cap) {
+    size_t o = 0;
+    for (const char *p = src; *p && o + 1 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { if (o + 2 < cap) { out[o++] = '\\'; out[o++] = (char)c; } }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
+        else if (c == '\t') { out[o++] = '\\'; out[o++] = 't'; }
+        else if (c == '\b') { out[o++] = '\\'; out[o++] = 'b'; }
+        else if (c == '\f') { out[o++] = '\\'; out[o++] = 'f'; }
+        else if (c < 0x20) { o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c); }
+        else out[o++] = (char)c;
     }
-    long depth = jnum(body, "depth", 4);
-    long max_pages = jnum(body, "max_pages", 500);
-    char scope[16] = "host";
-    jstr(body, "scope", scope, sizeof scope);
+    out[o] = 0;
+}
+
+static void send_json(int fd, int code, const char *status, const char *body) {
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof hdr,
+        "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
+        code, status, strlen(body));
+    write(fd, hdr, (size_t)hl);
+    write(fd, body, strlen(body));
+}
+
+/* ---------- handlers ---------- */
+
+static void handle_crawl_post(int fd, const char *mem_path, const char *body, size_t blen) {
+    char url[1024] = {0}, scope[16] = "host";
+    jget(body, blen, "url", url, sizeof url);
+    if (!url[0]) { send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing url\"}"); return; }
+    long depth = jget_long(body, blen, "depth", 4);
+    long max_pages = jget_long(body, blen, "max_pages", 500);
+    jget(body, blen, "scope", scope, sizeof scope);
 
     ms_db_t *db = NULL;
-    if (db_corpus_open_rw(mem_path, &db) != 0) {
-        write(fd, "HTTP/1.1 500 Internal Server Error\r\n\r\n", 38);
-        return;
-    }
-    frontier_enqueue(db, url, 0, 1000000.0);
+    if (db_corpus_open_rw(mem_path, &db) != 0) { send_json(fd, 500, "Internal Server Error", "{\"ok\":false}"); return; }
+    frontier_enqueue_scoped(db, url, 0, 1000000.0, scope, NULL);
     db_close(db);
 
 #ifndef _WIN32
@@ -102,29 +215,31 @@ static void handle_crawl_post(int fd, const char *mem_path, const char *body) {
         _exit(0);
     }
 #endif
-    char resp[1400];
+    char eurl[2048], escope[64], resp[4300];
+    json_escape(url, eurl, sizeof eurl);
+    json_escape(scope, escope, sizeof escope);
     int rl = snprintf(resp, sizeof resp,
-        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\n\r\n"
         "{\"ok\":true,\"url\":\"%s\",\"depth\":%ld,\"max_pages\":%ld,\"scope\":\"%s\"}",
-        url, depth, max_pages, scope);
-    write(fd, resp, rl);
+        eurl, depth, max_pages, escope);
+    send_json(fd, 202, "Accepted", resp);
+    (void)rl;
 }
+
+static long count(sqlite3 *h, const char *sql);
 
 static void handle_crawl_status(int fd, const char *mem_path) {
     ms_db_t *db = NULL;
-    if (db_corpus_open_rw(mem_path, &db) != 0) {
-        write(fd, "HTTP/1.1 500 Internal Server Error\r\n\r\n", 38);
-        return;
-    }
+    if (db_corpus_open_rw(mem_path, &db) != 0) { send_json(fd, 500, "Internal Server Error", "{\"ok\":false}"); return; }
     int p = frontier_count_state(db, 0), a = frontier_count_state(db, 1);
     int d = frontier_count_state(db, 2), f = frontier_count_state(db, 3);
     int s = frontier_count_state(db, 4);
+    long workers = count(db_handle(db),
+        "SELECT COUNT(DISTINCT owner) FROM frontier WHERE state=1 AND owner IS NOT NULL");
     char resp[512];
-    int rl = snprintf(resp, sizeof resp,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
-        "{\"pending\":%d,\"active\":%d,\"done\":%d,\"failed\":%d,\"skipped\":%d}",
-        p, a, d, f, s);
-    write(fd, resp, rl);
+    snprintf(resp, sizeof resp,
+        "{\"pending\":%d,\"active\":%d,\"done\":%d,\"failed\":%d,\"skipped\":%d,\"workers\":%ld}",
+        p, a, d, f, s, workers);
+    send_json(fd, 200, "OK", resp);
     db_close(db);
 }
 
@@ -138,23 +253,16 @@ static long count(sqlite3 *h, const char *sql) {
     return c;
 }
 
-static void handle_scrape_post(int fd, const char *mem_path, const char *body) {
+static void handle_scrape_post(int fd, const char *mem_path, const char *body, size_t blen) {
     char query[1024] = {0};
-    jstr(body, "query", query, sizeof query);
-    if (!query[0]) {
-        write(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n"
-                  "{\"ok\":false,\"error\":\"missing query\"}", 80);
-        return;
-    }
-    long intensity = jnum(body, "intensity", 2);
+    jget(body, blen, "query", query, sizeof query);
+    if (!query[0]) { send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing query\"}"); return; }
+    long intensity = jget_long(body, blen, "intensity", 2);
     if (intensity < 0) intensity = 0;
     if (intensity > 4) intensity = 4;
     intensity_preset_t ip = intensity_preset((int)intensity);
     ms_db_t *db = NULL;
-    if (db_corpus_open_rw(mem_path, &db) != 0) {
-        write(fd, "HTTP/1.1 500 Internal Server Error\r\n\r\n", 38);
-        return;
-    }
+    if (db_corpus_open_rw(mem_path, &db) != 0) { send_json(fd, 500, "Internal Server Error", "{\"ok\":false}"); return; }
     int n = relevance_gate(db, query, ip.threshold, ip.sources * 4, NULL);
     db_close(db);
 #ifndef _WIN32
@@ -170,66 +278,200 @@ static void handle_scrape_post(int fd, const char *mem_path, const char *body) {
         }
     }
 #endif
-    char resp[512];
-    int rl = snprintf(resp, sizeof resp,
-        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\n\r\n"
-        "{\"ok\":true,\"promoted\":%d,\"query\":\"%s\"}", n, query);
-    write(fd, resp, rl);
+    char eq[2048], resp[4200];
+    json_escape(query, eq, sizeof eq);
+    snprintf(resp, sizeof resp, "{\"ok\":true,\"promoted\":%d,\"query\":\"%s\"}", n, eq);
+    send_json(fd, 202, "Accepted", resp);
 }
 
 static void handle_registry_status(int fd, const char *mem_path) {
     ms_db_t *db = NULL;
-    if (db_corpus_open_rw(mem_path, &db) != 0) {
-        write(fd, "HTTP/1.1 500 Internal Server Error\r\n\r\n", 38);
-        return;
-    }
+    if (db_corpus_open_rw(mem_path, &db) != 0) { send_json(fd, 500, "Internal Server Error", "{\"ok\":false}"); return; }
     sqlite3 *h = db_handle(db);
     long total = count(h, "SELECT COUNT(*) FROM source_registry");
     long scraped = count(h, "SELECT COUNT(*) FROM source_registry WHERE scraped=1");
     long pending = total - scraped;
     char resp[512];
-    int rl = snprintf(resp, sizeof resp,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+    snprintf(resp, sizeof resp,
         "{\"total\":%ld,\"scraped\":%ld,\"pending\":%ld}", total, scraped, pending);
-    write(fd, resp, rl);
+    send_json(fd, 200, "OK", resp);
     db_close(db);
+}
+
+/* ---- OpenAI-compatible adapter (integration layer) ---- */
+
+static int json_last_user(const char *js, size_t len, char *out, size_t cap) {
+    out[0] = 0;
+    jsmn_parser pr;
+    jsmn_init(&pr);
+    int n = jsmn_parse(&pr, js, len, NULL, 0);
+    if (n <= 0) return 0;
+    jsmntok_t *t = calloc((size_t)n, sizeof *t);
+    if (!t) return 0;
+    jsmn_init(&pr);
+    if (jsmn_parse(&pr, js, len, t, (unsigned int)n) <= 0) { free(t); return 0; }
+    int i = 1, end = 1 + t[0].size, msgs = -1;
+    while (i + 1 < end && i + 1 < n) {
+        jsmntok_t *k = &t[i], *v = &t[i + 1];
+        i += 2;
+        if (v->type == JSMN_OBJECT || v->type == JSMN_ARRAY) i += v->size;
+        if (k->type == JSMN_STRING && (size_t)(k->end - k->start) == 8 &&
+            strncmp(js + k->start, "messages", 8) == 0) { msgs = i - 1; break; }
+    }
+    int found = 0;
+    if (msgs >= 0 && msgs < n) {
+        int ai = msgs + 1, aend = msgs + 1 + t[msgs].size;
+        while (ai < aend && ai < n) {
+            jsmntok_t *obj = &t[ai];
+            int oi = ai + 1, oend = ai + 1 + obj->size;
+            ai = oend;
+            const char *role = NULL; size_t rl = 0;
+            const char *content = NULL; size_t cl = 0;
+            int j = oi;
+            while (j + 1 < oend && j + 1 < n) {
+                jsmntok_t *k = &t[j], *v = &t[j + 1];
+                j += 2;
+                if (v->type == JSMN_OBJECT || v->type == JSMN_ARRAY) j += v->size;
+                if (k->type == JSMN_STRING) {
+                    size_t kl = (size_t)(k->end - k->start);
+                    if (kl == 4 && strncmp(js + k->start, "role", 4) == 0 && v->type == JSMN_STRING) {
+                        role = js + v->start; rl = (size_t)(v->end - v->start);
+                    } else if (kl == 7 && strncmp(js + k->start, "content", 7) == 0 && v->type == JSMN_STRING) {
+                        content = js + v->start; cl = (size_t)(v->end - v->start);
+                    }
+                }
+            }
+            if (role && rl == 4 && strncmp(role, "user", 4) == 0 && content) {
+                if (cl >= cap) cl = cap - 1;
+                memcpy(out, content, cl);
+                out[cl] = 0;
+                found = 1;
+            }
+        }
+    }
+    free(t);
+    return found;
+}
+
+typedef struct {
+    char completed[1024];
+    char claim[512];
+    char urls[8][1024];
+    int n_urls;
+} oai_ctx_t;
+
+static int oai_collect(void *v, const agent_event_t *ev) {
+    oai_ctx_t *c = v;
+    if (strcmp(ev->type, "completed") == 0 || strcmp(ev->type, "cancelled") == 0) {
+        snprintf(c->completed, sizeof c->completed, "%s", ev->payload_json ? ev->payload_json : "{}");
+    } else if (strcmp(ev->type, "claim_scored") == 0) {
+        snprintf(c->claim, sizeof c->claim, "%s", ev->payload_json ? ev->payload_json : "{}");
+    } else if (strcmp(ev->type, "result_ranked") == 0 && c->n_urls < 8) {
+        char u[1024];
+        jget(ev->payload_json ? ev->payload_json : "{}", strlen(ev->payload_json ? ev->payload_json : "{}"), "url", u, sizeof u);
+        if (u[0]) snprintf(c->urls[c->n_urls++], 1024, "%s", u);
+    }
+    return 0;
+}
+
+static void build_oai_content(const oai_ctx_t *c, char *out, size_t cap) {
+    char ev_status[64] = {0}, ans_status[64] = {0}, search_status[64] = {0};
+    jget(c->completed, strlen(c->completed), "evidence_status", ev_status, sizeof ev_status);
+    jget(c->completed, strlen(c->completed), "answer_status", ans_status, sizeof ans_status);
+    jget(c->completed, strlen(c->completed), "search_status", search_status, sizeof search_status);
+    if (strcmp(ans_status, "answer_generated") == 0) {
+        snprintf(out, cap, "%s", "(answer unavailable)");
+        return;
+    }
+    long sup = 0, con = 0, grp = 0;
+    if (c->claim[0]) {
+        char b[16];
+        jget(c->claim, strlen(c->claim), "support", b, sizeof b); sup = strtol(b, NULL, 10);
+        jget(c->claim, strlen(c->claim), "contradict", b, sizeof b); con = strtol(b, NULL, 10);
+        jget(c->claim, strlen(c->claim), "independent_groups", b, sizeof b); grp = strtol(b, NULL, 10);
+    }
+    size_t o = 0;
+    o += (size_t)snprintf(out + o, cap - o, "Search %s. Evidence: %s. Supporting claims: %ld, "
+        "contradicting: %ld, independent groups: %ld.",
+        search_status[0] ? search_status : "completed",
+        ev_status[0] ? ev_status : "not_collected", sup, con, grp);
+    if (c->n_urls > 0) {
+        o += (size_t)snprintf(out + o, cap - o, " Top sources:");
+        for (int i = 0; i < c->n_urls && o < cap; i++)
+            o += (size_t)snprintf(out + o, cap - o, "\n- %s", c->urls[i]);
+    }
+}
+
+static void handle_chat_completions(int fd, ms_db_t *db, search_provider_t *provider,
+                                    const char *body, size_t blen) {
+    char content[4096];
+    if (!json_last_user(body, blen, content, sizeof content) || !content[0]) {
+        send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"missing user message\"}}");
+        return;
+    }
+    char sbuf[16] = {0};
+    if (jget(body, blen, "stream", sbuf, sizeof sbuf) && strcmp(sbuf, "true") == 0) {
+        send_json(fd, 400, "Bad Request", "{\"error\":{\"message\":\"streaming not supported\"}}");
+        return;
+    }
+    char model[64] = "msearch";
+    jget(body, blen, "model", model, sizeof model);
+
+    agent_t *a = agent_create(db, provider);
+    agent_request_t ar;
+    memset(&ar, 0, sizeof ar);
+    ar.request_id = "openai";
+    ar.mode = MS_MODE_RESEARCH;
+    ar.input_text.ptr = content;
+    ar.input_text.len = strlen(content);
+    ar.max_queries = 4;
+    ar.max_results_per_query = 10;
+    ar.max_seconds = 30;
+    ar.max_bytes = 4u * 1024u * 1024u;
+    ar.use_memory = 1;
+
+    oai_ctx_t oc;
+    memset(&oc, 0, sizeof oc);
+    agent_run(a, &ar, oai_collect, &oc);
+    agent_destroy(a);
+
+    char answer[8192], econtent[8192];
+    build_oai_content(&oc, answer, sizeof answer);
+    json_escape(answer, econtent, sizeof econtent);
+    char resp[16384];
+    snprintf(resp, sizeof resp,
+        "{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":%ld,"
+        "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+        "\"content\":\"%s\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,"
+        "\"completion_tokens\":0,\"total_tokens\":0}}",
+        (long)time(NULL), model, econtent);
+    send_json(fd, 200, "OK", resp);
 }
 
 /* Handle one request; returns after responding. */
 static void handle(int fd, ms_db_t *db, search_provider_t *provider,
                    const char *mem_path) {
-    char req[8192]; ssize_t n = read(fd, req, sizeof req - 1);
-    if (n <= 0) return;
-    req[n] = 0;
-    int is_post = strncmp(req, "POST", 4) == 0;
+    char req[MAX_REQ];
+    char method[8] = {0}, path[2048] = {0}, query[4096] = {0};
+    char *body = NULL; size_t body_len = 0;
+    int rr = read_request(fd, req, sizeof req, method, sizeof method,
+                          path, sizeof path, query, sizeof query, &body, &body_len);
+    if (rr == -2) { send_json(fd, 413, "Payload Too Large", "{\"ok\":false}"); return; }
+    if (rr != 0) { send_json(fd, 400, "Bad Request", "{\"ok\":false}"); return; }
+    int is_post = strcmp(method, "POST") == 0;
 
-    char *sp = strchr(req, ' ');
-    if (!sp) { write(fd, "HTTP/1.1 400 Bad Request\r\n\r\n", 26); return; }
-    char *path = sp + 1;
-    char *q = strchr(path, '?');
-    char query[4096] = {0};
-    if (q) { char *sp2 = strchr(q, ' '); size_t l = sp2 ? (size_t)(sp2 - q - 1) : strlen(q + 1); if (l >= sizeof query) l = sizeof query - 1; memcpy(query, q + 1, l); query[l] = 0; }
-    char *pend = strchr(path, ' ');
-    if (pend) *pend = 0;
-
-    if (strcmp(path, "/crawl") == 0 && is_post) {
-        char *body = strstr(req, "\r\n\r\n");
-        body = body ? body + 4 : (char *)"";
-        handle_crawl_post(fd, mem_path, body);
+    if (strcmp(path, "/crawl") == 0 && is_post) { handle_crawl_post(fd, mem_path, body, body_len); return; }
+    if (strcmp(path, "/crawl/status") == 0) { handle_crawl_status(fd, mem_path); return; }
+    if (strcmp(path, "/scrape") == 0 && is_post) { handle_scrape_post(fd, mem_path, body, body_len); return; }
+    if (strcmp(path, "/registry/status") == 0) { handle_registry_status(fd, mem_path); return; }
+    if (strcmp(path, "/v1/models") == 0 && !is_post) {
+        send_json(fd, 200, "OK",
+            "{\"object\":\"list\",\"data\":[{\"id\":\"msearch\",\"object\":\"model\","
+            "\"owned_by\":\"local\"}]}");
         return;
     }
-    if (strcmp(path, "/crawl/status") == 0) {
-        handle_crawl_status(fd, mem_path);
-        return;
-    }
-    if (strcmp(path, "/scrape") == 0 && is_post) {
-        char *body = strstr(req, "\r\n\r\n");
-        body = body ? body + 4 : (char *)"";
-        handle_scrape_post(fd, mem_path, body);
-        return;
-    }
-    if (strcmp(path, "/registry/status") == 0) {
-        handle_registry_status(fd, mem_path);
+    if (strcmp(path, "/v1/chat/completions") == 0 && is_post) {
+        handle_chat_completions(fd, db, provider, body, body_len);
         return;
     }
 
@@ -249,7 +491,7 @@ static void handle(int fd, ms_db_t *db, search_provider_t *provider,
     char header[256];
     int hl = snprintf(header, sizeof header,
         "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n");
-    write(fd, header, hl);
+    write(fd, header, (size_t)hl);
 
     if (text[0]) {
         agent_t *a = agent_create(db, provider);
@@ -296,6 +538,11 @@ int http_serve(const char *mem_path, int port, volatile int *cancel) {
     while (!g_stop) {
         int c = accept(srv, NULL, NULL);
         if (c < 0) continue;
+#ifndef _WIN32
+        /* Bounded wait so a slow client cannot block the server indefinitely. */
+        struct timeval tv; tv.tv_sec = 5; tv.tv_usec = 0;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+#endif
         handle(c, db, provider, mem_path);
         close(c);
     }

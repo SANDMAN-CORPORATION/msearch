@@ -4,12 +4,28 @@
 #include "db.h"
 #include "worker.h"
 #include "ms_compat.h"
+#include <curl/curl.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+
+static void host_of(const char *url, char *out, size_t cap) {
+    out[0] = 0;
+    CURLU *u = curl_url();
+    if (u && curl_url_set(u, CURLUPART_URL, url, 0) == CURLUE_OK) {
+        char *h = NULL;
+        if (curl_url_get(u, CURLUPART_HOST, &h, 0) == CURLUE_OK && h) {
+            snprintf(out, cap, "%s", h);
+            for (char *x = out; *x; x++) *x = (char)tolower((unsigned char)*x);
+            curl_free(h);
+        }
+        curl_url_cleanup(u);
+    }
+}
 
 #define STARTER_SEED "https://en.wikipedia.org/wiki/Main_Page"
 
@@ -81,7 +97,10 @@ int auto_seed(const char *mem_path, const char *seedfile, int inline_pages, int 
     if (n <= 0) return -1;
     ms_db_t *db = NULL;
     if (db_corpus_open_rw(mem_path, &db) != 0) return -1;
-    for (int i = 0; i < n; i++) frontier_enqueue(db, seeds[i], 0, 1000000.0);
+    for (int i = 0; i < n; i++) {
+        char h[256]; host_of(seeds[i], h, sizeof h);
+        frontier_enqueue_scoped(db, seeds[i], 0, 1000000.0, "host", h);
+    }
     db_close(db);
 
     int processed = 0;

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 
 static char *ci(const char *h, const char *n) {
@@ -27,8 +28,15 @@ int extract_links(const char *html, char out[][1024], int max) {
         size_t len = (size_t)(q - start);
         if (len > 0 && len < 1024) {
             memcpy(out[n], start, len); out[n][len] = 0;
-            /* skip fragments and non-http schemes minimally */
-            if (strncmp(out[n], "http", 4) == 0 || out[n][0] == '/') n++;
+            /* Keep absolute, network-path, absolute-path, and relative refs;
+               skip fragments and non-navigational schemes. */
+            const char *v = out[n];
+            int skip = 0;
+            if (v[0] == '#') skip = 1;
+            else if (strncasecmp(v, "mailto:", 7) == 0 || strncasecmp(v, "tel:", 4) == 0 ||
+                     strncasecmp(v, "javascript:", 11) == 0 || strncasecmp(v, "data:", 5) == 0 ||
+                     strncasecmp(v, "about:", 6) == 0) skip = 1;
+            if (!skip) n++;
         }
         p = q;
     }

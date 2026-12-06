@@ -208,7 +208,7 @@ static int run_add(const char *mem_path, const char *url) {
                 curl_url_cleanup(lu);
             }
             if (strcasecmp(lh, host) != 0) continue;
-            if (frontier_enqueue(db, fc, 1, 500000.0) == 1) enq++;
+            if (frontier_enqueue_scoped(db, fc, 1, 500000.0, "host", host) == 1) enq++;
         }
         if (enq > 0 && !g_no_worker) auto_spawn_worker(mem_path);
     }
@@ -337,6 +337,20 @@ static void welcome(void) {
     printf("  %sCommands:%s /help  /stats  /add <url>  /export  /quit\n\n", B, R);
 }
 
+static void url_host_of(const char *url, char *out, size_t cap) {
+    out[0] = 0;
+    CURLU *u = curl_url();
+    if (u && curl_url_set(u, CURLUPART_URL, url, 0) == CURLUE_OK) {
+        char *h = NULL;
+        if (curl_url_get(u, CURLUPART_HOST, &h, 0) == CURLUE_OK && h) {
+            snprintf(out, cap, "%s", h);
+            for (char *x = out; *x; x++) *x = (char)tolower((unsigned char)*x);
+            curl_free(h);
+        }
+        curl_url_cleanup(u);
+    }
+}
+
 static void usage(void) {
     int c = use_color();
     const char *C = c ? "\033[36m" : "", *B = c ? "\033[1m" : "", *R = c ? "\033[0m" : "";
@@ -453,7 +467,10 @@ static int run_crawl(const char *mem_path, int argc, char **argv) {
                 while (fgets(line, sizeof line, sf)) {
                     size_t z = strlen(line);
                     while (z && (line[z-1] == '\n' || line[z-1] == '\r' || line[z-1] == ' ')) line[--z] = 0;
-                    if (line[0]) frontier_enqueue(cdb, line, 0, 1000000.0);
+                    if (line[0]) {
+                        char lh[256]; url_host_of(line, lh, sizeof lh);
+                        frontier_enqueue_scoped(cdb, line, 0, 1000000.0, "host", lh);
+                    }
                 }
                 fclose(sf);
                 printf("seeded frontier from %s\n", seedfile);
@@ -679,8 +696,9 @@ int main(int argc, char **argv) {
     /* M8: local HTTP server. msearch serve [port]. */
     if (argc >= 2 && strcmp(argv[1], "serve") == 0) {
         int port = argc >= 3 ? atoi(argv[2]) : 8765;
+        int rc = http_serve(mem_path, port, (volatile int *)&g_cancel);
         curl_global_cleanup();
-        return http_serve(mem_path, port, (volatile int *)&g_cancel);
+        return rc;
     }
 
     /* Named collections (many-to-many labels). msearch collections ... */
@@ -869,7 +887,8 @@ int main(int argc, char **argv) {
                 rc = crawl_drain(NULL, crawl_progress_print, NULL, cancel);
             }
         } else if (url[0]) {
-            frontier_enqueue(cdb, url, 0, 1000000.0);
+            char uh[256]; url_host_of(url, uh, sizeof uh);
+            frontier_enqueue_scoped(cdb, url, 0, 1000000.0, "host", uh);
             rc = crawl_drain(NULL, crawl_progress_print, NULL, cancel);
         } else {
             rc = crawl_drain(NULL, crawl_progress_print, NULL, cancel);

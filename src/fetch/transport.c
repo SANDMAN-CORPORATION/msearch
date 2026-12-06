@@ -59,38 +59,17 @@ static char *normalize_media_type(const char *ct) {
     return j ? strdup(buf) : NULL;
 }
 
-static int do_fetch(const char *url, fetch_result_t *out,
-              long timeout_ms, size_t max_bytes,
-              volatile int *cancel, char *err, size_t errsz,
-              long range_start, long range_end,
-              const char *etag_in, const char *lm_in) {
-    memset(out, 0, sizeof *out);
-    if (max_bytes == 0) max_bytes = 4u * 1024u * 1024u;
-
-    /* Parse + validate scheme/host via libcurl URL API. */
-    CURLU *u = curl_url();
-    if (!u) { snprintf(err, errsz, "url parse failed"); return -1; }
-    if (curl_url_set(u, CURLUPART_URL, url, 0) != CURLUE_OK) {
-        curl_url_cleanup(u); snprintf(err, errsz, "malformed url"); return -1;
-    }
-    char scheme[16] = {0}, host[256] = {0};
-    char *hs = NULL, *hh = NULL;
-    if (curl_url_get(u, CURLUPART_SCHEME, &hs, 0) == CURLUE_OK && hs) { snprintf(scheme, sizeof scheme, "%s", hs); curl_free(hs); }
-    if (curl_url_get(u, CURLUPART_HOST, &hh, 0) == CURLUE_OK && hh) { snprintf(host, sizeof host, "%s", hh); curl_free(hh); }
-    curl_url_cleanup(u);
-    if (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) {
-        snprintf(err, errsz, "unsupported scheme"); return -1;
-    }
-    if (!host[0]) { snprintf(err, errsz, "missing host"); return -1; }
-
-    /* SSRF: resolve and pin to first acceptable public address. */
+/* Resolve host and pin to the first acceptable public address.
+   Fills `resolve` (host:port:ip) for CURLOPT_RESOLVE. Returns 0 ok, -1 on failure. */
+static int resolve_and_pin(const char *host, const char *scheme,
+                           char *resolve, size_t rcap,
+                           char *err, size_t errsz) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, NULL, &hints, &res) != 0) {
         snprintf(err, errsz, "dns failed"); return -1;
     }
-    char resolve[512] = {0};
     int pinned = 0;
     for (struct addrinfo *p = res; p; p = p->ai_next) {
         char ip[64];
@@ -110,58 +89,156 @@ static int do_fetch(const char *url, fetch_result_t *out,
             if ((a6->s6_addr[0]&0xfe)==0xfc) continue;
             inet_ntop(AF_INET6, a6, ip, sizeof ip);
         } else continue;
-        snprintf(resolve, sizeof resolve, "%s:%s:%s",
+        snprintf(resolve, rcap, "%s:%s:%s",
                  host, strcmp(scheme,"https")==0?"443":"80", ip);
         pinned = 1; break;
     }
     freeaddrinfo(res);
     if (!pinned) { snprintf(err, errsz, "no public address for %s", host); return -1; }
+    return 0;
+}
+
+/* Redirect policy (pure, no network): validates a redirect hop before connecting.
+   Returns 0 if allowed, -1 with a message otherwise. */
+int redirect_policy_check(const char *orig_host, const char *scheme, const char *host,
+                          int redirects_left, char *err, size_t errsz) {
+    if (redirects_left <= 0) { snprintf(err, errsz, "too many redirects"); return -1; }
+    if (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) {
+        snprintf(err, errsz, "unsupported redirect scheme"); return -1;
+    }
+    if (!host[0]) { snprintf(err, errsz, "redirect missing host"); return -1; }
+    if (strcasecmp(host, orig_host) != 0) {
+        snprintf(err, errsz, "cross-host redirect rejected"); return -1;
+    }
+    return 0;
+}
+
+static int do_fetch(const char *url, fetch_result_t *out,
+              long timeout_ms, size_t max_bytes,
+              volatile int *cancel, char *err, size_t errsz,
+              long range_start, long range_end,
+              const char *etag_in, const char *lm_in) {
+    memset(out, 0, sizeof *out);
+    if (max_bytes == 0) max_bytes = 4u * 1024u * 1024u;
 
     buf_t b = {0}; b.max = max_bytes;
-    CURL *c = curl_easy_init();
-    if (!c) { snprintf(err, errsz, "curl init failed"); return -1; }
-    curl_easy_setopt(c, CURLOPT_URL, url);
-    if (range_start >= 0) {
-        char rng[64];
-        snprintf(rng, sizeof rng, "%ld-%ld", range_start, range_end);
-        curl_easy_setopt(c, CURLOPT_RANGE, rng);
-    }
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
     hdr_t hdr; memset(&hdr, 0, sizeof hdr);
-    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hdr);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "msearch/0.1");
-    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "gzip, deflate, br");
-    curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, timeout_ms > 0 ? timeout_ms : 15000);
-    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
-#if LIBCURL_VERSION_NUM >= 0x075500
-    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
-#else
-    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-    curl_easy_setopt(c, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-#endif
-    /* Pin the connection to the validated address via a resolve slist. */
-    struct curl_slist *sl = NULL;
-    sl = curl_slist_append(sl, resolve);
-    if (etag_in && etag_in[0]) { char h[300]; snprintf(h, sizeof h, "If-None-Match: %s", etag_in); sl = curl_slist_append(sl, h); }
-    if (lm_in && lm_in[0]) { char h[300]; snprintf(h, sizeof h, "If-Modified-Since: %s", lm_in); sl = curl_slist_append(sl, h); }
-    curl_easy_setopt(c, CURLOPT_RESOLVE, sl);
 
-    CURLcode rc = curl_easy_perform(c);
+    char cur_url[2048];
+    snprintf(cur_url, sizeof cur_url, "%s", url);
+    char orig_host[256] = {0};
+    int first = 1, redirects_left = 5;
     long status = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    char *ct = NULL;
-    curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &ct);
-    char *eff = NULL;
-    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
-    curl_slist_free_all(sl);
-    curl_easy_cleanup(c);
+    char ctype[128] = {0};
+    char eff_url[2048] = {0};
 
-    if (rc != CURLE_OK) { free(b.data); snprintf(err, errsz, "fetch failed: %s", curl_easy_strerror(rc)); return -1; }
-    if (cancel && *cancel) { free(b.data); snprintf(err, errsz, "cancelled"); return -1; }
+    for (;;) {
+        /* Parse + validate scheme/host of the current hop. */
+        CURLU *u = curl_url();
+        if (!u) { snprintf(err, errsz, "url parse failed"); return -1; }
+        if (curl_url_set(u, CURLUPART_URL, cur_url, 0) != CURLUE_OK) {
+            curl_url_cleanup(u); snprintf(err, errsz, "malformed url"); return -1;
+        }
+        char scheme[16] = {0}, host[256] = {0};
+        char *hs = NULL, *hh = NULL;
+        if (curl_url_get(u, CURLUPART_SCHEME, &hs, 0) == CURLUE_OK && hs) { snprintf(scheme, sizeof scheme, "%s", hs); curl_free(hs); }
+        if (curl_url_get(u, CURLUPART_HOST, &hh, 0) == CURLUE_OK && hh) { snprintf(host, sizeof host, "%s", hh); curl_free(hh); }
+        curl_url_cleanup(u);
+        if (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) {
+            snprintf(err, errsz, "unsupported scheme"); return -1;
+        }
+        if (!host[0]) { snprintf(err, errsz, "missing host"); return -1; }
+        if (first) snprintf(orig_host, sizeof orig_host, "%s", host);
+
+        /* SSRF: resolve and pin to first acceptable public address (every hop). */
+        char resolve[512] = {0};
+        if (resolve_and_pin(host, scheme, resolve, sizeof resolve, err, errsz) != 0)
+            return -1;
+
+        buf_t hop = {0}; hop.max = max_bytes;
+        CURL *c = curl_easy_init();
+        if (!c) { snprintf(err, errsz, "curl init failed"); return -1; }
+        curl_easy_setopt(c, CURLOPT_URL, cur_url);
+        if (first && range_start >= 0) {
+            char rng[64];
+            snprintf(rng, sizeof rng, "%ld-%ld", range_start, range_end);
+            curl_easy_setopt(c, CURLOPT_RANGE, rng);
+        }
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &hop);
+        curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, header_cb);
+        curl_easy_setopt(c, CURLOPT_HEADERDATA, &hdr);
+        curl_easy_setopt(c, CURLOPT_USERAGENT, "msearch/0.1");
+        curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "gzip, deflate, br");
+        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, timeout_ms > 0 ? timeout_ms : 15000);
+        /* No automatic redirect following: each hop is validated explicitly. */
+        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(c, CURLOPT_MAXREDIRS, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+        curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+        curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        curl_easy_setopt(c, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
+        struct curl_slist *sl = NULL;
+        sl = curl_slist_append(sl, resolve);
+        /* Conditional validators apply only to the first request. */
+        if (first && etag_in && etag_in[0]) { char h[300]; snprintf(h, sizeof h, "If-None-Match: %s", etag_in); sl = curl_slist_append(sl, h); }
+        if (first && lm_in && lm_in[0]) { char h[300]; snprintf(h, sizeof h, "If-Modified-Since: %s", lm_in); sl = curl_slist_append(sl, h); }
+        curl_easy_setopt(c, CURLOPT_RESOLVE, sl);
+
+        CURLcode rc = curl_easy_perform(c);
+        long st = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+        char *ct = NULL;
+        curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &ct);
+        char *eff = NULL;
+        curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
+        char *redir = NULL;
+        curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &redir);
+        /* Copy strings out before the handle is freed. */
+        snprintf(ctype, sizeof ctype, "%s", ct ? ct : "");
+        snprintf(eff_url, sizeof eff_url, "%s", eff ? eff : cur_url);
+        char redir_url[2048] = {0};
+        snprintf(redir_url, sizeof redir_url, "%s", redir ? redir : "");
+        curl_slist_free_all(sl);
+        curl_easy_cleanup(c);
+
+        status = st;
+        if (rc != CURLE_OK) { free(hop.data); snprintf(err, errsz, "fetch failed: %s", curl_easy_strerror(rc)); return -1; }
+        if (cancel && *cancel) { free(hop.data); snprintf(err, errsz, "cancelled"); return -1; }
+
+        /* Redirect: validate the target before connecting to it. */
+        if (status >= 300 && status < 400 && redir_url[0]) {
+            char rscheme[16] = {0}, rhost[256] = {0};
+            CURLU *ru = curl_url();
+            if (ru && curl_url_set(ru, CURLUPART_URL, redir_url, 0) == CURLUE_OK) {
+                char *rhs = NULL, *rhh = NULL;
+                if (curl_url_get(ru, CURLUPART_SCHEME, &rhs, 0) == CURLUE_OK && rhs) { snprintf(rscheme, sizeof rscheme, "%s", rhs); curl_free(rhs); }
+                if (curl_url_get(ru, CURLUPART_HOST, &rhh, 0) == CURLUE_OK && rhh) { snprintf(rhost, sizeof rhost, "%s", rhh); curl_free(rhh); }
+            }
+            if (ru) curl_url_cleanup(ru);
+            /* Same-host + scheme + count policy (pure). */
+            if (redirect_policy_check(orig_host, rscheme, rhost, redirects_left, err, errsz) != 0) {
+                free(hop.data); return -1;
+            }
+            /* Per-hop SSRF re-validation of the redirect host. */
+            char e2[128] = {0};
+            if (ssrf_host_allowed(rhost, e2, sizeof e2) != 0) {
+                free(hop.data); snprintf(err, errsz, "%s", e2[0] ? e2 : "redirect ssrf rejected"); return -1;
+            }
+            snprintf(cur_url, sizeof cur_url, "%s", redir_url);
+            redirects_left--;
+            first = 0;
+            free(hop.data);
+            continue;
+        }
+
+        /* Terminal hop: commit body. */
+        b = hop;
+        break;
+    }
 
     /* 304 Not Modified: fresh copy, no body. */
     if (status == 304) {
@@ -173,35 +250,13 @@ static int do_fetch(const char *url, fetch_result_t *out,
         return 0;
     }
 
-    /* Post-fetch: reject cross-host redirect (M2 same-host policy). */
-    if (eff && eff[0]) {
-        CURLU *u2 = curl_url();
-        if (u2 && curl_url_set(u2, CURLUPART_URL, eff, 0) == CURLUE_OK) {
-            char h2[256] = {0};
-            char *hh2 = NULL;
-            if (curl_url_get(u2, CURLUPART_HOST, &hh2, 0) == CURLUE_OK && hh2) { snprintf(h2, sizeof h2, "%s", hh2); curl_free(hh2); }
-            if (h2[0] && strcasecmp(h2, host) != 0) {
-                curl_url_cleanup(u2); free(b.data);
-                snprintf(err, errsz, "cross-host redirect rejected");
-                return -1;
-            }
-            /* Per-hop SSRF: re-validate the effective host (covers same-host
-               redirects that resolve to a private address). */
-            if (h2[0] && ssrf_host_allowed(h2, err, errsz) != 0) {
-                curl_url_cleanup(u2); free(b.data);
-                return -1;
-            }
-            curl_url_cleanup(u2);
-        }
-    }
-
     char canon[1024];
-    if (url_canonicalize(eff && eff[0] ? eff : url, canon, sizeof canon) != 0)
-        snprintf(canon, sizeof canon, "%s", eff && eff[0] ? eff : url);
+    if (url_canonicalize(eff_url[0] ? eff_url : url, canon, sizeof canon) != 0)
+        snprintf(canon, sizeof canon, "%s", eff_url[0] ? eff_url : url);
 
     out->final_url = strdup(canon);
     out->status_code = status;
-    out->content_type = normalize_media_type(ct);
+    out->content_type = normalize_media_type(ctype[0] ? ctype : NULL);
     out->body = b.data;
     out->body_len = b.len;
     char hash[17]; fnv1a_hex(b.data, b.len, hash);

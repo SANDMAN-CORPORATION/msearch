@@ -75,11 +75,34 @@ static void test_invalid(void) {
     expect_fail("");
 }
 
+static void expect_resolve(const char *base, const char *rel, const char *want) {
+    char out[2048];
+    int rc = url_resolve(base, rel, out, sizeof out);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL resolve('%s','%s'): returned %d\n", base, rel, rc);
+        fails++; return;
+    }
+    if (strcmp(out, want) != 0) {
+        fprintf(stderr, "FAIL resolve('%s','%s'): got '%s' want '%s'\n", base, rel, out, want);
+        fails++;
+    }
+}
+
+static void test_resolve(void) {
+    expect_resolve("https://example.com/dir/page", "about",  "https://example.com/dir/about");
+    expect_resolve("https://example.com/dir/page", "./b",    "https://example.com/dir/b");
+    expect_resolve("https://example.com/dir/page", "../a",   "https://example.com/a");
+    expect_resolve("https://example.com/dir/page", "/abs",   "https://example.com/abs");
+    expect_resolve("https://example.com/dir/page", "//other.test/x", "https://other.test/x");
+    expect_resolve("https://example.com/dir/page", "?q=1",   "https://example.com/dir/page?q=1");
+}
+
 int main(void) {
     test_normalization();
     test_tracking();
     test_invariants();
     test_invalid();
+    test_resolve();
     if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     printf("url tests passed\n");
     return 0;

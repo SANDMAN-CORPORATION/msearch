@@ -45,6 +45,7 @@ int minhash_signature(const char *text, unsigned int **out, int num_hashes) {
     }
     if (nw == 0) { free(sig); return 0; }
     int k = 5;
+    if (nw < k) k = nw;   /* short doc: one whole-document shingle (distinct signatures) */
     for (int i = 0; i + k <= nw; i++) {
         char sh[512]; size_t o = 0;
         for (int j = 0; j < k; j++) {
@@ -187,6 +188,7 @@ int dedup_strip_boilerplate(sqlite3 *h, long long page_id, const char *host, con
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h,
         "SELECT id, text FROM passage WHERE page_id=?", -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_int64(st, 1, page_id);
     typedef struct { long long id; char text[512]; int drop; } prow_t;
     prow_t rows[256]; int nr = 0;
     while (sqlite3_step(st) == SQLITE_ROW && nr < 256) {
@@ -230,13 +232,8 @@ int dedup_strip_boilerplate(sqlite3 *h, long long page_id, const char *host, con
     int kept = 0;
     for (int i = 0; i < nr; i++) {
         if (rows[i].drop) {
-            /* Best-effort FTS removal (contentless_delete) before the row. */
-            if (sqlite3_prepare_v2(h, "DELETE FROM passage_fts WHERE rowid=?", -1, &st, NULL) == SQLITE_OK) {
-                sqlite3_bind_int64(st, 1, rows[i].id);
-                sqlite3_step(st);
-                sqlite3_finalize(st);
-            }
-            if (sqlite3_prepare_v2(h, "DELETE FROM passage WHERE id=?", -1, &st, NULL) == SQLITE_OK) {
+            /* Non-destructive: flag as boilerplate; keep passage + FTS row. */
+            if (sqlite3_prepare_v2(h, "UPDATE passage SET boilerplate=1 WHERE id=?", -1, &st, NULL) == SQLITE_OK) {
                 sqlite3_bind_int64(st, 1, rows[i].id);
                 sqlite3_step(st);
                 sqlite3_finalize(st);
@@ -251,20 +248,28 @@ long long compact_raw_body(sqlite3 *h, long long page_id) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h, "SELECT raw_body, length(raw_body) FROM page WHERE id=?", -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_int64(st, 1, page_id);
-    const unsigned char *raw = NULL; int rawlen = 0;
+    /* Copy the blob into owned memory BEFORE finalizing: SQLite owns the
+       sqlite3_column_blob() pointer and it is invalid after finalize. */
+    unsigned char *raw = NULL; int rawlen = 0;
     if (sqlite3_step(st) == SQLITE_ROW) {
-        raw = sqlite3_column_blob(st, 0);
         rawlen = sqlite3_column_bytes(st, 0);
+        const void *blob = sqlite3_column_blob(st, 0);
+        if (rawlen > 0 && blob) {
+            raw = malloc((size_t)rawlen);
+            if (!raw) { sqlite3_finalize(st); return -1; }
+            memcpy(raw, blob, (size_t)rawlen);
+        }
     }
     sqlite3_finalize(st);
-    if (!raw || rawlen < 64) return 0;
+    if (!raw || rawlen < 64) { free(raw); return 0; }
     /* Skip if already zlib-compressed (0x78 0x01/0x9c/0xda). */
-    if (rawlen >= 2 && raw[0] == 0x78 && (raw[1] == 0x01 || raw[1] == 0x9c || raw[1] == 0xda)) return 0;
+    if (rawlen >= 2 && raw[0] == 0x78 && (raw[1] == 0x01 || raw[1] == 0x9c || raw[1] == 0xda)) { free(raw); return 0; }
 #ifdef HAVE_ZLIB
     uLongf clen = compressBound((uLong)rawlen);
     unsigned char *cbuf = malloc(clen);
-    if (!cbuf) return -1;
-    if (compress2(cbuf, &clen, raw, (uLong)rawlen, 9) != Z_OK) { free(cbuf); return -1; }
+    if (!cbuf) { free(raw); return -1; }
+    if (compress2(cbuf, &clen, raw, (uLong)rawlen, 9) != Z_OK) { free(cbuf); free(raw); return -1; }
+    free(raw);
     if ((long long)clen >= rawlen) { free(cbuf); return 0; }
     if (sqlite3_prepare_v2(h, "UPDATE page SET raw_body=? WHERE id=?", -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_blob(st, 1, cbuf, (int)clen, SQLITE_STATIC);
@@ -274,6 +279,7 @@ long long compact_raw_body(sqlite3 *h, long long page_id) {
     free(cbuf);
     return (long long)rawlen - (long long)clen;
 #else
+    free(raw);
     return 0;
 #endif
 }

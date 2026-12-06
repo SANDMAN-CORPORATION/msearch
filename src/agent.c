@@ -40,6 +40,9 @@ void agent_destroy(agent_t *a) {
 void agent_set_cancel_flag(agent_t *a, volatile int *f) { a->cancel_flag = f; }
 void agent_cancel(agent_t *a) { if (a) a->cancelled = 1; }
 
+ms_db_t *agent_db(agent_t *a) { return a ? a->db : NULL; }
+search_provider_t *agent_provider(agent_t *a) { return a ? a->provider : NULL; }
+
 static int cancelled(agent_t *a) {
     if (a->cancelled) return 1;
     if (a->cancel_flag && *a->cancel_flag) return 1;
@@ -483,11 +486,14 @@ int agent_run(agent_t *a, const agent_request_t *req,
         emit(emit_fn, emit_ctx, "result_ranked", pl);
     }
 
-    /* M4: INVESTIGATE — fetch top-ranked pages, extract passages, gate evidence. */
+    /* M4: INVESTIGATE — fetch top-ranked pages, extract passages, evaluate evidence. */
     const char *investigate_status = NULL;
+    int ev_sufficient = 0, ev_contradictory = 0, ev_collected = 0;
     if (req->mode == MS_MODE_INVESTIGATE) {
-        int total_passages = 0, groups = 0, scenarios = 0;
-        char seen_hosts[32][256]; int nhosts = 0;
+        evidence_claim_t extra[128]; int n_extra = 0;
+        int total_passages = 0;
+        char qbuf[1024];
+        snprintf(qbuf, sizeof qbuf, "%.*s", (int)req->input_text.len, req->input_text.ptr);
         long timeout = req->max_seconds > 0 ? (long)req->max_seconds * 1000 : 15000;
         size_t maxb = req->max_bytes > 0 ? req->max_bytes : 4u * 1024u * 1024u;
         int fetched = 0;
@@ -507,13 +513,9 @@ int agent_run(agent_t *a, const agent_request_t *req,
                 if (extract_content(fr.content_type, fr.body, fr.body_len, &er) != 0) {
                     fetch_result_free(&fr); continue;
                 }
-                /* host for group counting */
-                char host[256] = {0};
-                const char *h = strstr(fr.final_url, "://");
-                if (h) { h += 3; const char *slash = strchr(h, '/'); size_t hl = slash ? (size_t)(slash - h) : strlen(h); if (hl >= sizeof host) hl = sizeof host - 1; memcpy(host, h, hl); host[hl] = 0; }
-                int newhost = 1;
-                for (int s = 0; s < nhosts; s++) if (strcmp(seen_hosts[s], host) == 0) { newhost = 0; break; }
-                if (newhost && nhosts < 32) { snprintf(seen_hosts[nhosts++], 256, "%s", host); groups++; scenarios++; }
+                n_extra += claims_extract_inmemory((const char *const *)er.passages,
+                                                    (int)er.passage_count, extra + n_extra,
+                                                    128 - n_extra);
                 total_passages += (int)er.passage_count;
                 char ev[256];
                 snprintf(ev, sizeof ev, "{\"url\":\"%s\",\"passages\":%zu}", fr.final_url, er.passage_count);
@@ -523,53 +525,42 @@ int agent_run(agent_t *a, const agent_request_t *req,
                 fetch_result_free(&fr);
             }
         }
-        int sufficient = evidence_gate(total_passages, groups, scenarios);
-        char evc[512];
+        evidence_result_t ev;
+        evidence_evaluate(db_handle(a->db), qbuf, extra, n_extra, &ev);
+        ev_sufficient = ev.sufficient;
+        ev_contradictory = ev.contradictory;
+        ev_collected = (total_passages > 0);
+        char evc[1024];
         snprintf(evc, sizeof evc,
-            "{\"passages\":%d,\"groups\":%d,\"scenarios\":%d,\"sufficient\":%s}",
-            total_passages, groups, scenarios, sufficient ? "true" : "false");
+            "{\"passages\":%d,\"support\":%d,\"contradict\":%d,\"independent_groups\":%d,"
+            "\"sufficient\":%s,\"contradictory\":%s}",
+            total_passages, ev.n_support, ev.n_contradict, ev.independent_groups,
+            ev.sufficient ? "true" : "false", ev.contradictory ? "true" : "false");
         emit(emit_fn, emit_ctx, "evidence_updated", evc);
-        investigate_status = sufficient ? "answered" : "insufficient_evidence";
-    }
-
-    /* M4: compute research metrics (claims, groups, scenarios) from ranked rows. */
-    char rclaims[64][17]; size_t nrclaims = 0;
-    char rhosts[64][256]; size_t nrhosts = 0;
-    for (size_t bi = 0; bi < nblocks; bi++) {
-        collect_t *c = &blocks[bi];
-        for (size_t r = 0; r < c->n; r++) {
-            const char *fp_src = c->rows[r].title[0] ? c->rows[r].title : c->rows[r].url;
-            char fp[17]; claim_fingerprint(fp_src, fp);
-            int dup = 0;
-            for (size_t s = 0; s < nrclaims; s++) if (strcmp(rclaims[s], fp) == 0) { dup = 1; break; }
-            if (!dup && nrclaims < 64) snprintf(rclaims[nrclaims++], 17, "%s", fp);
-            const char *u = c->rows[r].url;
-            const char *h = u ? strstr(u, "://") : NULL;
-            char host[256] = {0};
-            if (h) { h += 3; const char *slash = strchr(h, '/'); size_t hl = slash ? (size_t)(slash - h) : strlen(h); if (hl >= sizeof host) hl = sizeof host - 1; memcpy(host, h, hl); host[hl] = 0; }
-            int hdup = 0;
-            for (size_t s = 0; s < nrhosts; s++) if (strcmp(rhosts[s], host) == 0) { hdup = 1; break; }
-            if (!hdup && nrhosts < 64) snprintf(rhosts[nrhosts++], 256, "%s", host);
-        }
+        investigate_status = ev.sufficient ? "answered" : "insufficient_evidence";
     }
 
     for (size_t bi = 0; bi < nblocks; bi++) free(blocks[bi].rows);
     free(blocks);
 
-    /* M4: research relevance (claim clusters + evidence gate). */
+    /* M4: research relevance (deterministic evidence evaluation). */
     const char *final_status = NULL;
     if (req->mode == MS_MODE_RESEARCH) {
-        int group_count = (int)nrhosts;
-        int scenario_count = (int)nrhosts; /* provisional: host == scenario */
-        int sufficient = evidence_gate((int)total, group_count, scenario_count);
-        char cs[512];
+        char qbuf[1024];
+        snprintf(qbuf, sizeof qbuf, "%.*s", (int)req->input_text.len, req->input_text.ptr);
+        evidence_result_t ev;
+        evidence_evaluate(db_handle(a->db), qbuf, NULL, 0, &ev);
+        ev_sufficient = ev.sufficient;
+        ev_contradictory = ev.contradictory;
+        ev_collected = (ev.n_support > 0 || ev.n_contradict > 0);
+        char cs[1024];
         snprintf(cs, sizeof cs,
-            "{\"claims\":%zu,\"passages\":%d,\"groups\":%d,\"scenarios\":%d,"
-            "\"sufficient\":%s}",
-            nrclaims, (int)total, group_count, scenario_count,
-            sufficient ? "true" : "false");
+            "{\"support\":%d,\"contradict\":%d,\"independent_groups\":%d,"
+            "\"sufficient\":%s,\"contradictory\":%s}",
+            ev.n_support, ev.n_contradict, ev.independent_groups,
+            ev.sufficient ? "true" : "false", ev.contradictory ? "true" : "false");
         emit(emit_fn, emit_ctx, "claim_scored", cs);
-        final_status = sufficient ? "answered" : "insufficient_evidence";
+        final_status = ev.sufficient ? "answered" : "insufficient_evidence";
     }
 
     const char *status;
@@ -582,14 +573,23 @@ int agent_run(agent_t *a, const agent_request_t *req,
 
     const char *mode_str = req->mode == MS_MODE_INVESTIGATE ? "investigate"
                          : req->mode == MS_MODE_RESEARCH ? "research" : "rank";
-    char fin[640];
+    const char *search_status = failed_queries ? MS_SEARCH_FAILED : MS_SEARCH_COMPLETED;
+    const char *evidence_status = MS_EVIDENCE_NONE;
+    if (ev_collected) evidence_status = MS_EVIDENCE_COLLECTED;
+    if (ev_sufficient) evidence_status = MS_EVIDENCE_SUFFICIENT;
+    else if (ev_contradictory) evidence_status = MS_EVIDENCE_CONTRADICTORY;
+    else if (ev_collected) evidence_status = MS_EVIDENCE_INSUFFICIENT;
+    const char *answer_status = MS_ANSWER_UNAVAILABLE;
+    char fin[768];
     snprintf(fin, sizeof fin,
         "{\"status\":\"%s\",\"mode\":\"%s\",\"queries\":%zu,"
         "\"results\":%zu,\"sources\":%zu,\"answer\":null,"
+        "\"search_status\":\"%s\",\"evidence_status\":\"%s\",\"answer_status\":\"%s\","
         "\"failed_queries\":%zu,\"bytes_used\":%zu,"
         "\"memory\":{\"available\":%s,\"mode\":\"%s\"},"
         "\"provider\":\"%s\"}",
         status, mode_str, plan.count, total, sources,
+        search_status, evidence_status, answer_status,
         failed_queries, bytes_used,
         db_memory_attached(a->db) ? "true" : "false",
         db_memory_attached(a->db) ? "readonly" : "unavailable",

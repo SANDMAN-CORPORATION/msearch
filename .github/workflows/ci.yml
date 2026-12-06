@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev zlib1g-dev
+      - name: build
+        run: make
+      - name: test
+        run: make test
+
+  sanitizer:
+    runs-on: ubuntu-latest
+    env:
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev zlib1g-dev
+      - name: build with sanitizers
+        run: make clean && make CFLAGS="-std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -D_DEFAULT_SOURCE -Iinclude -Ithird_party/jsmn" LDLIBS="-lsqlite3 -lcurl -lm -lpthread"
+      - name: test with sanitizers
+        run: make test CFLAGS="-std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -D_DEFAULT_SOURCE -Iinclude -Ithird_party/jsmn" LDLIBS="-lsqlite3 -lcurl -lm -lpthread"

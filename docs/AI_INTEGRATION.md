@@ -20,15 +20,31 @@ to the deterministic plan (deterministic perspectives first, AI appended). The A
 
 ## AI frameworks adopt msearch (msearch as a tool)
 
-Three surfaces, same engine:
+Two surfaces today, same engine:
 
 1. **Library API** — call `agent_run(agent, request, emit, ctx)` from C/C++/Rust (FFI).
-2. **NDJSON HTTP** — `msearch serve 8765` then `GET /search?q=...&mode=rank`.
-3. **OpenAI-compatible tool shim** — point any OpenAI SDK / LangChain at
-  `http://127.0.0.1:8765/v1` and call msearch as a chat tool (the server runs msearch
-  and returns the NDJSON summary as the assistant message).
+2. **NDJSON HTTP** — `msearch serve 8765` exposes these routes on
+   `http://127.0.0.1:8765`:
+   - `GET /?q=<query>&mode=rank|investigate|research` — NDJSON event stream
+     (`application/x-ndjson`), one JSON object per line.
+   - `POST /crawl` — body `{"url":...,"depth":N,"max_pages":N,"scope":"host|domain|external"}`;
+     enqueues a bounded crawl and returns `202`.
+   - `GET /crawl/status` — frontier counts (`pending/active/done/failed/skipped`).
+   - `POST /scrape` — body `{"query":...,"intensity":0..4}`; promotes relevant
+     registry sources and drains them.
+   - `GET /registry/status` — source-registry totals.
 
-### LangChain / OpenAI SDK (Python)
+### OpenAI-compatible tool shim
+
+`msearch serve` exposes an OpenAI-compatible adapter (integration layer over the
+agent; the core stays protocol-independent):
+
+- `POST /v1/chat/completions` — body `{model, messages:[...]}`; uses the last
+  `role:"user"` message, runs the agent in research mode, and returns a
+  non-streaming OpenAI response. `content` is a deterministic evidence summary
+  (search/evidence status + supporting/contradicting/independent counts + top
+  source URLs); it never fabricates an answer. `stream:true` → 400.
+- `GET /v1/models` — lists the local `msearch` model.
 
 ```python
 from openai import OpenAI

@@ -33,6 +33,17 @@ typedef struct {
 typedef struct { const char *type; const char *payload_json; } agent_event_t;
 typedef int (*agent_event_fn)(void *ctx, const agent_event_t *event);
 
+/* Status vocabulary (additive; the legacy `status` field is preserved). */
+#define MS_SEARCH_COMPLETED   "search_completed"
+#define MS_SEARCH_FAILED      "search_failed"
+#define MS_EVIDENCE_NONE      "not_collected"
+#define MS_EVIDENCE_COLLECTED "evidence_collected"
+#define MS_EVIDENCE_SUFFICIENT "evidence_sufficient"
+#define MS_EVIDENCE_INSUFFICIENT "insufficient_evidence"
+#define MS_EVIDENCE_CONTRADICTORY "evidence_contradictory"
+#define MS_ANSWER_UNAVAILABLE "answer_unavailable"
+#define MS_ANSWER_GENERATED   "answer_generated"
+
 /* Provider is borrowed: the caller owns its lifetime. */
 agent_t *agent_create(ms_db_t *db, search_provider_t *provider);
 void     agent_destroy(agent_t *agent);
@@ -40,5 +51,9 @@ void     agent_set_cancel_flag(agent_t *agent, volatile int *flag);
 void     agent_cancel(agent_t *agent);
 int      agent_run(agent_t *a, const agent_request_t *req,
                    agent_event_fn emit, void *emit_ctx);
+
+/* Accessors for the capability layer (agent_cap.c). Borrowed. */
+ms_db_t *agent_db(agent_t *a);
+search_provider_t *agent_provider(agent_t *a);
 
 #endif

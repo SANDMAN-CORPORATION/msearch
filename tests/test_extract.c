@@ -83,6 +83,39 @@ int main(void) {
     CHECK(bs == 2);
     extract_result_free(&br);
 
+    /* UTF-8: numeric entities above ASCII are preserved as UTF-8, not '?'. */
+    const char *u8 = "<html><body><p>caf&#233; na&#239;ve &#x4e2d;&#x6587; text long enough for a passage here</p></body></html>";
+    extract_result_t ur8;
+    CHECK(extract_content("text/html", (const unsigned char *)u8, strlen(u8), &ur8) == 0);
+    int sawUtf8 = 0, sawQuestion = 0;
+    for (size_t i = 0; i < ur8.passage_count; i++) {
+        if (strstr(ur8.passages[i], "caf\xC3\xA9")) sawUtf8 = 1;   /* café */
+        if (strchr(ur8.passages[i], '?')) sawQuestion = 1;
+    }
+    CHECK(sawUtf8);
+    CHECK(!sawQuestion);
+    extract_result_free(&ur8);
+
+    /* Links: relative hrefs are returned; non-navigational schemes are not. */
+    const char *lh = "<a href='about'>a</a><a href='../x'>b</a>"
+                     "<a href='mailto:a@b.c'>m</a><a href='#frag'>f</a>"
+                     "<a href='/abs'>c</a>";
+    char links[16][1024];
+    int nl = extract_links(lh, links, 16);
+    int sawAbout = 0, sawRel = 0, sawMailto = 0, sawFrag = 0, sawAbs = 0;
+    for (int i = 0; i < nl; i++) {
+        if (strcmp(links[i], "about") == 0) sawAbout = 1;
+        if (strcmp(links[i], "../x") == 0) sawRel = 1;
+        if (strncasecmp(links[i], "mailto:", 7) == 0) sawMailto = 1;
+        if (links[i][0] == '#') sawFrag = 1;
+        if (strcmp(links[i], "/abs") == 0) sawAbs = 1;
+    }
+    CHECK(sawAbout);
+    CHECK(sawRel);
+    CHECK(sawAbs);
+    CHECK(!sawMailto);
+    CHECK(!sawFrag);
+
     printf(fails ? "test_extract: %d failures\n" : "test_extract: ok\n", fails);
     return fails ? 1 : 0;
 }

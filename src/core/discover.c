@@ -41,38 +41,13 @@ static void parse_url(const char *url, dparts_t *p) {
     for (char *x = p->host; *x; x++) *x = (char)tolower((unsigned char)*x);
 }
 
-static const char *MULTI_SUFFIX[] = {
-    "co.uk","org.uk","ac.uk","gov.uk","com.au","net.au","org.au","co.jp","co.nz",
-    "co.za","com.br","com.cn","com.mx","co.in","co.kr","com.sg","com.hk", NULL
-};
-
-static void registrable_domain(const char *host, char *out, size_t osz) {
-    const char *dot1 = strrchr(host, '.');
-    if (!dot1) { snprintf(out, osz, "%s", host); return; }
-    const char *label_start = dot1;
-    while (label_start > host && label_start[-1] != '.') label_start--;
-    if (label_start > host) {
-        for (int i = 0; MULTI_SUFFIX[i]; i++) {
-            if (strlen(label_start) == strlen(MULTI_SUFFIX[i]) &&
-                strcasecmp(label_start, MULTI_SUFFIX[i]) == 0) {
-                const char *dot3 = NULL;
-                for (const char *q = label_start - 1; q >= host; q--)
-                    if (*q == '.') { dot3 = q; break; }
-                if (dot3) label_start = dot3 + 1;
-                break;
-            }
-        }
-    }
-    snprintf(out, osz, "%s", label_start);
-}
-
 static int in_scope(const char *host, const char *host0, const char *domain0,
                     const char *scope, int allow_external) {
     if (allow_external) return 1;
     if (scope && strcmp(scope, "domain") == 0) {
         char a[256], b[256];
-        registrable_domain(host, a, sizeof a);
-        registrable_domain(domain0, b, sizeof b);
+        url_registrable_domain(host, a, sizeof a);
+        url_registrable_domain(domain0, b, sizeof b);
         return strcasecmp(a, b) == 0;
     }
     return strcasecmp(host, host0) == 0;
@@ -153,7 +128,7 @@ int discover_site(const char *seed, int max_pages, const char *scope,
     dparts_t up; parse_url(canon, &up);
     char host0[256], domain0[256];
     snprintf(host0, sizeof host0, "%s", up.host);
-    registrable_domain(up.host, domain0, sizeof domain0);
+    url_registrable_domain(up.host, domain0, sizeof domain0);
 
     dqueue_t q = {0};
     qpush(&q, canon, 0);

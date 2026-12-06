@@ -52,8 +52,25 @@ static void decode_entities(const char *in, char *out, size_t outsz) {
             unsigned long cp = 0;
             if (ent[1] == 'x' || ent[1] == 'X') cp = strtoul(ent + 2, NULL, 16);
             else cp = strtoul(ent + 1, NULL, 10);
-            if (cp < 0x80) num[0] = (char)cp, num[1] = 0;
-            else num[0] = '?', num[1] = 0;
+            size_t n = 0;
+            if (cp < 0x80) {
+                num[n++] = (char)cp;
+            } else if (cp < 0x800) {
+                num[n++] = (char)(0xC0 | (cp >> 6));
+                num[n++] = (char)(0x80 | (cp & 0x3F));
+            } else if (cp < 0x10000) {
+                num[n++] = (char)(0xE0 | (cp >> 12));
+                num[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                num[n++] = (char)(0x80 | (cp & 0x3F));
+            } else if (cp < 0x200000) {
+                num[n++] = (char)(0xF0 | (cp >> 18));
+                num[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                num[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                num[n++] = (char)(0x80 | (cp & 0x3F));
+            } else {
+                num[n++] = '?';
+            }
+            num[n] = 0;
             rep = num;
         } else {
             rep = named_entity(ent, elen);
