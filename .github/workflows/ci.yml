@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev zlib1g-dev libpsl-dev
       - name: build
         run: make
       - name: test
@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev zlib1g-dev libpsl-dev
       - name: build with sanitizers
         run: make clean && make CFLAGS="-std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -D_DEFAULT_SOURCE -Iinclude -Ithird_party/jsmn" LDLIBS="-lsqlite3 -lcurl -lm -lpthread"
       - name: test with sanitizers

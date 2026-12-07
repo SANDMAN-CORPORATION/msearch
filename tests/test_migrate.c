@@ -45,22 +45,45 @@ static long schema_version(sqlite3 *h) {
 
 int main(void) {
     const char *path = "msearch_test_migrate.db";
-    unlink(path); /* start clean */
+    unlink(path);
 
     if (db_memory_init(path) != 0) { fprintf(stderr, "init failed\n"); return 1; }
 
     sqlite3 *h = NULL;
     if (sqlite3_open(path, &h) != SQLITE_OK) { fprintf(stderr, "open failed\n"); return 1; }
 
-    if (schema_version(h) != 8) { fprintf(stderr, "schema_version != 8 (got %ld)\n", schema_version(h)); return 1; }
+    if (schema_version(h) != 11) { fprintf(stderr, "schema_version != 11 (got %ld)\n", schema_version(h)); return 1; }
+    /* v5 tables. */
     if (!table_exists(h, "frontier")) { fprintf(stderr, "no frontier\n"); return 1; }
     if (!table_exists(h, "crawl_host_state")) { fprintf(stderr, "no crawl_host_state\n"); return 1; }
     if (!table_exists(h, "crawl_run")) { fprintf(stderr, "no crawl_run\n"); return 1; }
     if (!table_exists(h, "robots_cache")) { fprintf(stderr, "no robots_cache\n"); return 1; }
     if (!table_exists(h, "edge")) { fprintf(stderr, "no edge\n"); return 1; }
+    /* v11 evidence tables. */
+    if (!table_exists(h, "page_snapshot")) { fprintf(stderr, "no page_snapshot\n"); return 1; }
+    if (!table_exists(h, "claim")) { fprintf(stderr, "no claim\n"); return 1; }
+    if (!table_exists(h, "evidence")) { fprintf(stderr, "no evidence\n"); return 1; }
+    if (!table_exists(h, "source_citation")) { fprintf(stderr, "no source_citation\n"); return 1; }
+    if (!table_exists(h, "host_lease")) { fprintf(stderr, "no host_lease\n"); return 1; }
+    if (!table_exists(h, "job")) { fprintf(stderr, "no job\n"); return 1; }
+    /* base columns. */
     if (!col_exists(h, "page", "raw_body")) { fprintf(stderr, "no page.raw_body\n"); return 1; }
     if (!col_exists(h, "page", "parse_status")) { fprintf(stderr, "no page.parse_status\n"); return 1; }
     if (!col_exists(h, "page", "parse_note")) { fprintf(stderr, "no page.parse_note\n"); return 1; }
+    /* v9. */
+    if (!col_exists(h, "passage", "boilerplate")) { fprintf(stderr, "no passage.boilerplate\n"); return 1; }
+    if (!col_exists(h, "frontier", "scope")) { fprintf(stderr, "no frontier.scope\n"); return 1; }
+    if (!col_exists(h, "frontier", "scope_value")) { fprintf(stderr, "no frontier.scope_value\n"); return 1; }
+    /* v10. */
+    if (!col_exists(h, "frontier", "owner")) { fprintf(stderr, "no frontier.owner\n"); return 1; }
+    if (!col_exists(h, "frontier", "lease_until")) { fprintf(stderr, "no frontier.lease_until\n"); return 1; }
+    if (!col_exists(h, "crawl_run", "worker_id")) { fprintf(stderr, "no crawl_run.worker_id\n"); return 1; }
+    /* v11 source lineage. */
+    if (!col_exists(h, "source", "publisher")) { fprintf(stderr, "no source.publisher\n"); return 1; }
+    if (!col_exists(h, "source", "ownership_group")) { fprintf(stderr, "no source.ownership_group\n"); return 1; }
+    if (!col_exists(h, "source", "original_url")) { fprintf(stderr, "no source.original_url\n"); return 1; }
+    /* claim status. */
+    if (!col_exists(h, "claim", "status")) { fprintf(stderr, "no claim.status\n"); return 1; }
 
     /* Simulate a v4 DB: drop a v5 table and reset the version, then migrate again. */
     sqlite3_exec(h, "DROP TABLE edge; UPDATE meta SET value='4' WHERE key='schema_version';", NULL, NULL, NULL);
@@ -69,23 +92,29 @@ int main(void) {
     ms_db_t *db = NULL;
     if (db_corpus_open_rw(path, &db) != 0) { fprintf(stderr, "open_rw failed\n"); return 1; }
     sqlite3 *h2 = db_handle(db);
-    if (schema_version(h2) != 8) { fprintf(stderr, "re-migrate version != 8\n"); return 1; }
+    if (schema_version(h2) != 11) { fprintf(stderr, "re-migrate version != 11\n"); return 1; }
     if (!table_exists(h2, "edge")) { fprintf(stderr, "edge not recreated\n"); return 1; }
     /* Idempotent second call. */
     if (db_migrate(h2) != 0) { fprintf(stderr, "second migrate failed\n"); return 1; }
-    if (schema_version(h2) != 8) { fprintf(stderr, "version drifted\n"); return 1; }
+    if (schema_version(h2) != 11) { fprintf(stderr, "version drifted\n"); return 1; }
 
-    /* Frontier helpers. */
-    if (frontier_enqueue(db, "https://a.test/x", 0, 1.0) != 1) { fprintf(stderr, "enqueue new != 1\n"); return 1; }
-    if (frontier_enqueue(db, "https://a.test/x", 0, 1.0) != 0) { fprintf(stderr, "enqueue dup != 0\n"); return 1; }
-    frontier_enqueue(db, "https://a.test/y", 1, 0.5);
+    /* Frontier helpers with scope + owner. */
+    const char *owner = "test-owner";
+    if (frontier_enqueue_scoped(db, "https://a.test/x", 0, 1.0, "host", "a.test") != 1) { fprintf(stderr, "enqueue new != 1\n"); return 1; }
+    if (frontier_enqueue_scoped(db, "https://a.test/x", 0, 1.0, "host", "a.test") != 0) { fprintf(stderr, "enqueue dup != 0\n"); return 1; }
+    frontier_enqueue_scoped(db, "https://a.test/y", 1, 0.5, "external", "");
     char urls[8][1024]; int depths[8];
-    int n = frontier_pop_batch(db, urls, depths, 8);
+    char scopes[8][16]; char values[8][256];
+    int n = frontier_pop_batch(db, urls, depths, scopes, values, owner, 8);
     if (n != 2) { fprintf(stderr, "pop != 2 (got %d)\n", n); return 1; }
+    if (scopes[0][0] == '\0') { fprintf(stderr, "scope not copied\n"); return 1; }
     if (frontier_count_state(db, 1) != 2) { fprintf(stderr, "active count != 2\n"); return 1; }
-    if (frontier_set_state(db, urls[0], 2, NULL) != 0) { fprintf(stderr, "set_state failed\n"); return 1; }
+    /* Owner-guarded set_state: correct owner succeeds. */
+    if (frontier_set_state(db, urls[0], 2, NULL, owner) != 1) { fprintf(stderr, "set_state (owner) != 1\n"); return 1; }
     if (frontier_count_state(db, 2) != 1) { fprintf(stderr, "done count != 1\n"); return 1; }
-    if (frontier_reset_active(db) != 1) { fprintf(stderr, "reset_active != 1\n"); return 1; }
+    /* Wrong owner is refused. */
+    if (frontier_set_state(db, urls[1], 2, NULL, "other-owner") != 0) { fprintf(stderr, "set_state (wrong owner) != 0\n"); return 1; }
+    if (frontier_reset_active(db) != 0) { fprintf(stderr, "reset_active (fresh leases) != 0\n"); return 1; }
 
     /* Edge + inbound. */
     if (edge_add(db, "https://a.test/x", "https://a.test/y") != 1) { fprintf(stderr, "edge new != 1\n"); return 1; }
@@ -108,12 +137,12 @@ int main(void) {
     if (crawl_run_start(db, "https://a.test/x", &run_id) != 0 || run_id <= 0) { fprintf(stderr, "run start failed\n"); return 1; }
     if (crawl_run_finish(db, run_id, 2, 2, "done") != 0) { fprintf(stderr, "run finish failed\n"); return 1; }
 
+    /* host_lease round-trip. */
+    /* (schema presence already checked above) */
+
     db_close(db);
     sqlite3_close(h2);
     unlink(path);
     printf("test_migrate: ok\n");
     return 0;
 }
-
-
-

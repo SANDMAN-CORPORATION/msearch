@@ -63,6 +63,8 @@ typedef struct {
 } corpus_page_t;
 
 int  db_corpus_open_rw(const char *path, ms_db_t **out);
+/* Like db_corpus_open_rw but fails (does not create) when create_if_missing is 0. */
+int  db_corpus_open_rw_ex(const char *path, ms_db_t **out, int create_if_missing);
 /* Returns 0 on success, 1 on duplicate canonical URL (no-op), -1 on error. */
 int  db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id);
 int  db_corpus_integrity_check(ms_db_t *db);
@@ -113,6 +115,10 @@ int  host_state_set(ms_db_t *db, const char *host, int delay_ms,
                     long long last_request, int in_flight);
 /* Reset stale in-flight counters (crash left them > 0). Returns rows changed. */
 int  host_state_reset_stale(ms_db_t *db);
+/* Cross-process host lease (atomic reservation). Returns 1 acquired, 0 denied, -1 error. */
+int  host_lease_acquire(ms_db_t *db, const char *host, const char *owner,
+                       int delay_ms, long long *out_last_request);
+int  host_lease_release(ms_db_t *db, const char *host, const char *owner);
 
 /* ---- robots cache ---- */
 /* Returns 1 if a cached body was copied, 0 if absent, -1 on error. */

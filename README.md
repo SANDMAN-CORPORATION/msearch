@@ -41,7 +41,7 @@ and stores them in an offline, indexable corpus for research and data science.
 - Deterministic single-query planning over the local FTS index (works offline).
 - Native FTS5 retrieval over a local corpus (works offline).
 - Autonomous same-host crawler with a persistent, resumable frontier, bounded concurrency,
-  per-host politeness (robots + Crawl-delay), sitemap ingestion, and a real crawl-graph dataset.
+  per-host politeness (robots.txt allow/disallow subset; configurable delay, not robots Crawl-delay), sitemap ingestion, and a real crawl-graph dataset.
 - Capability-based acquisition (`msearch add URL` / `msearch crawl URL`): HTML/JSON/XML/CSV/text
   parsed to passages; PDF/binary stored raw with a parse status.
 - Source registry + relevance gate: `msearch discover URL` fills a metadata-only source/links

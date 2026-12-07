@@ -178,33 +178,27 @@ static int robots_check(crawl_shared_t *s, const char *host, const char *scheme,
 /* Persisted wall-clock milliseconds (survive reboot; monotonic only for elapsed). */
 static long long wall_ms(void) { return (long long)time(NULL) * 1000; }
 
-static void host_acquire(crawl_shared_t *s, const char *host) {
-    ms_mutex_lock(&s->dbmu);
+static int host_acquire(crawl_shared_t *s, const char *host) {
+    int delay = s->cfg.delay_ms > 0 ? s->cfg.delay_ms : 1000;
     for (;;) {
-        if (s->cancel && *s->cancel) { ms_mutex_unlock(&s->dbmu); return; }
-        int delay = 0, infl = 0; long long last = 0;
-        host_state_get(s->db, host, &delay, &last, &infl);
-        if (delay <= 0) delay = s->cfg.delay_ms > 0 ? s->cfg.delay_ms : 1000;
-        long long now = wall_ms();
-        long long wait = last + delay - now;
-        if (infl == 0 && wait <= 0) {
-            host_state_set(s->db, host, delay, now, 1);
+        if (s->cancel && *s->cancel) return 0;
+        long long last = 0;
+        int rc = host_lease_acquire(s->db, host, s->owner, delay, &last);
+        if (rc == 1) {
+            ms_mutex_lock(&s->dbmu);
             s->in_flight++;
             ms_mutex_unlock(&s->dbmu);
-            return;
+            return 1;
         }
-        ms_mutex_unlock(&s->dbmu);
-        int ms = infl > 0 ? 50 : (int)(wait > 1000 ? 1000 : (wait > 0 ? wait : 50));
-        ms_sleep(ms);
-        ms_mutex_lock(&s->dbmu);
+        if (rc < 0) return 0; /* error -> treat as cancelled */
+        /* denied: wait briefly and retry */
+        ms_sleep(50);
     }
 }
 
 static void host_release(crawl_shared_t *s, const char *host) {
+    host_lease_release(s->db, host, s->owner);
     ms_mutex_lock(&s->dbmu);
-    int delay = 0, infl = 0; long long last = 0;
-    host_state_get(s->db, host, &delay, &last, &infl);
-    host_state_set(s->db, host, delay, wall_ms(), infl > 0 ? infl - 1 : 0);
     if (s->in_flight > 0) s->in_flight--;
     ms_mutex_unlock(&s->dbmu);
 }
@@ -292,6 +286,15 @@ static void read_page_validators(sqlite3 *h, const char *url, char *etag, size_t
 
 static void process_url(crawl_shared_t *s, const char *url, int depth,
                         const char *scope, const char *value, const char *owner) {
+    /* Heartbeat: keep the run alive for crash-recovery purposes. */
+    if (s->run_id > 0) {
+        sqlite3_stmt *hb = NULL;
+        if (sqlite3_prepare_v2(db_handle(s->db), "UPDATE crawl_run SET heartbeat_at=? WHERE id=?", -1, &hb, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(hb, 1, (long long)time(NULL));
+            sqlite3_bind_int64(hb, 2, s->run_id);
+            sqlite3_step(hb); sqlite3_finalize(hb);
+        }
+    }
     urlparts_t up; parse_url(url, &up);
 
     if (!in_scope_entry(s, scope, value, up.host)) { mark(s, url, 4, "out of scope"); return; }
@@ -300,17 +303,37 @@ static void process_url(crawl_shared_t *s, const char *url, int depth,
     fetch_result_t fr; char e[256] = {0};
     int f = -1, attempt = 0;
     size_t maxb = s->cfg.raw_max > 0 ? s->cfg.raw_max : 4u * 1024u * 1024u;
+    /* Strict byte budget: reserve allowance before fetching. */
+    if (s->cfg.max_bytes > 0) {
+        ms_mutex_lock(&s->dbmu);
+        long long remaining = (long long)s->cfg.max_bytes - s->total_bytes;
+        if (remaining <= 0) { ms_mutex_unlock(&s->dbmu); mark(s, url, 4, "byte budget exhausted"); return; }
+        if ((long long)maxb > remaining) maxb = (size_t)remaining;
+        s->total_bytes += (long long)maxb; /* reserve */
+        ms_mutex_unlock(&s->dbmu);
+    }
     char etag[256] = {0}, lm[64] = {0};
     read_page_validators(db_handle(s->db), url, etag, sizeof etag, lm, sizeof lm);
     for (;;) {
         /* Renew the lease; if it was lost/reclaimed, do not fetch or mark. */
-        if (!frontier_touch(s->db, url, owner)) return;
-        host_acquire(s, up.host);
+        if (!frontier_touch(s->db, url, owner)) {
+            if (s->cfg.max_bytes > 0) { ms_mutex_lock(&s->dbmu); s->total_bytes -= (long long)maxb; ms_mutex_unlock(&s->dbmu); }
+            return;
+        }
+        if (!host_acquire(s, up.host)) {
+            if (s->cfg.max_bytes > 0) { ms_mutex_lock(&s->dbmu); s->total_bytes -= (long long)maxb; ms_mutex_unlock(&s->dbmu); }
+            return;
+        } /* cancelled while waiting for slot */
         f = fetch_url_cond(url, etag, lm, &fr, 15000, maxb, s->cancel, e, sizeof e);
         host_release(s, up.host);
         if (f == 0) break;
         attempt++;
         if (attempt >= 3 || (s->cancel && *s->cancel)) {
+            if (s->cfg.max_bytes > 0) {
+                ms_mutex_lock(&s->dbmu);
+                s->total_bytes -= (long long)maxb;
+                ms_mutex_unlock(&s->dbmu);
+            }
             mark(s, url, 3, e);
             /* Retry scheduling with exponential backoff (0 = exhausted). */
             int a = frontier_attempts(s->db, url);
@@ -397,8 +420,16 @@ static void process_url(crawl_shared_t *s, const char *url, int depth,
             }
         } else s->skipped++;
     }
-    s->total_bytes += (long long)fr.body_len;
-    ms_mutex_unlock(&s->dbmu);
+    /* Reconcile byte budget reservation with actual bytes fetched. */
+    if (s->cfg.max_bytes > 0) {
+        ms_mutex_lock(&s->dbmu);
+        s->total_bytes += (long long)fr.body_len - (long long)maxb;
+        ms_mutex_unlock(&s->dbmu);
+    } else {
+        ms_mutex_lock(&s->dbmu);
+        s->total_bytes += (long long)fr.body_len;
+        ms_mutex_unlock(&s->dbmu);
+    }
 
     /* Enqueue same-scope links (surface-mode hosts stay shallow). */
     int surface = host_in_surface_mode(db_handle(s->db), up.host);
@@ -503,9 +534,13 @@ static void run_pool(crawl_shared_t *s, int nthreads) {
     started = 0;
 #else
     pthread_t th[32];
+    int nstarted = 0;
     for (int i = 0; i < nthreads; i++) {
-        if (pthread_create(&th[i], NULL, worker_main, s) == 0) started++;
+        if (pthread_create(&th[nstarted], NULL, worker_main, s) == 0) {
+            nstarted++;
+        }
     }
+    started = nstarted;
 #endif
     if (started == 0) {
         worker_main(s); /* serial */
@@ -556,9 +591,10 @@ static int crawl_setup(const char *seed, const crawl_cfg_t *cfg, crawl_shared_t 
         crawl_run_start(db, canon, &run_id);
         s->run_id = run_id;
         { sqlite3_stmt *u = NULL;
-          if (sqlite3_prepare_v2(db_handle(db), "UPDATE crawl_run SET worker_id=? WHERE id=?", -1, &u, NULL) == SQLITE_OK) {
+          if (sqlite3_prepare_v2(db_handle(db), "UPDATE crawl_run SET worker_id=?,heartbeat_at=? WHERE id=?", -1, &u, NULL) == SQLITE_OK) {
               sqlite3_bind_text(u, 1, s->owner, -1, SQLITE_STATIC);
-              sqlite3_bind_int64(u, 2, run_id);
+              sqlite3_bind_int64(u, 2, (long long)time(NULL));
+              sqlite3_bind_int64(u, 3, run_id);
               sqlite3_step(u); sqlite3_finalize(u);
           } }
         /* Seed entry carries the run's scope so drain preserves isolation. */

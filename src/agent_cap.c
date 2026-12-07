@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 const char *agent_cap_op_name(ms_cap_op_t op) {
     switch (op) {
@@ -189,6 +190,23 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
 
         case MS_CAP_CRAWL: {
             input_str(req, buf, sizeof buf);
+            /* Persist a durable job row. */
+            sqlite3 *h = db_handle(db);
+            sqlite3_stmt *js = NULL;
+            long long job_row = 0;
+            if (sqlite3_prepare_v2(h,
+                "INSERT INTO job(job_id,operation,input,status,owner,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?)", -1, &js, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(js, 1, id, -1, SQLITE_STATIC);
+                sqlite3_bind_text(js, 2, "crawl", -1, SQLITE_STATIC);
+                sqlite3_bind_text(js, 3, buf, -1, SQLITE_STATIC);
+                sqlite3_bind_text(js, 4, "running", -1, SQLITE_STATIC);
+                sqlite3_bind_text(js, 5, "agent", -1, SQLITE_STATIC);
+                sqlite3_bind_int64(js, 6, (long long)time(NULL));
+                sqlite3_bind_int64(js, 7, (long long)time(NULL));
+                if (sqlite3_step(js) == SQLITE_DONE) job_row = sqlite3_last_insert_rowid(h);
+                sqlite3_finalize(js);
+            }
             crawl_cfg_t cfg;
             memset(&cfg, 0, sizeof cfg);
             cfg.max_depth = 4;
@@ -199,12 +217,51 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
             cfg.max_bytes = req->max_bytes;
             cfg.max_seconds = (int)req->max_seconds;
             int rc = crawl_site_ex(buf, &cfg, NULL, NULL, req->cancel);
-            emit_ev(emit, ctx, id, "cap_completed", "{}");
+            /* Update job status. */
+            if (job_row > 0) {
+                sqlite3_stmt *us = NULL;
+                if (sqlite3_prepare_v2(h,
+                    "UPDATE job SET status=?,updated_at=?,result=? WHERE id=?",
+                    -1, &us, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(us, 1, rc == 0 ? "completed" : "failed", -1, SQLITE_STATIC);
+                    sqlite3_bind_int64(us, 2, (long long)time(NULL));
+                    sqlite3_bind_text(us, 3, rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}", -1, SQLITE_STATIC);
+                    sqlite3_bind_int64(us, 4, job_row);
+                    sqlite3_step(us); sqlite3_finalize(us);
+                }
+            }
+            char cbuf[256];
+            snprintf(cbuf, sizeof cbuf, "{\"job_id\":\"%s\",\"rc\":%d}", id, rc);
+            emit_ev(emit, ctx, id, "cap_completed", cbuf);
             return rc;
         }
 
         case MS_CAP_JOB_STATUS: {
+            input_str(req, buf, sizeof buf);
             sqlite3 *h = db_handle(db);
+            /* If a job_id is supplied, report that job's status. */
+            if (buf[0]) {
+                sqlite3_stmt *st = NULL;
+                char jstatus[64] = "unknown", jresult[512] = "";
+                if (sqlite3_prepare_v2(h,
+                    "SELECT status,result FROM job WHERE job_id=?",
+                    -1, &st, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(st, 1, buf, -1, SQLITE_STATIC);
+                    if (sqlite3_step(st) == SQLITE_ROW) {
+                        const char *s = (const char *)sqlite3_column_text(st, 0);
+                        const char *r = (const char *)sqlite3_column_text(st, 1);
+                        if (s) snprintf(jstatus, sizeof jstatus, "%s", s);
+                        if (r) snprintf(jresult, sizeof jresult, "%s", r);
+                    }
+                    sqlite3_finalize(st);
+                }
+                char out[768];
+                snprintf(out, sizeof out, "{\"job_id\":\"%s\",\"status\":\"%s\",\"result\":%s}",
+                    buf, jstatus, jresult[0] ? jresult : "null");
+                emit_ev(emit, ctx, id, "job_status", out);
+                emit_ev(emit, ctx, id, "cap_completed", "{}");
+                return 0;
+            }
             long p0 = frontier_count_state(db, 0), a = frontier_count_state(db, 1);
             long d = frontier_count_state(db, 2), f = frontier_count_state(db, 3);
             long sk = frontier_count_state(db, 4);

@@ -100,8 +100,11 @@ int dedup_check(sqlite3 *h, const char *text, const char *host, const char *coll
     if (sqlite3_prepare_v2(h,
         "SELECT p.simhash FROM page p JOIN link l ON l.id=p.link_id "
         "JOIN source s ON s.id=l.source_id JOIN domain d ON d.id=s.domain_id "
-        "WHERE d.host=? AND p.simhash IS NOT NULL AND p.simhash<>'' LIMIT 200", -1, &st, NULL) == SQLITE_OK) {
+        "WHERE d.host=? AND p.simhash IS NOT NULL AND p.simhash<>'' "
+        "AND (?2 IS NULL OR ?2='' OR EXISTS (SELECT 1 FROM page_collection pc JOIN collection c ON c.id=pc.collection_id WHERE pc.page_id=p.id AND c.name=?2)) "
+        "LIMIT 200", -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, host ? host : "", -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, coll, -1, SQLITE_STATIC);
         while (sqlite3_step(st) == SQLITE_ROW) {
             const char *hex = (const char *)sqlite3_column_text(st, 0);
             if (hex) {
@@ -189,7 +192,7 @@ int dedup_strip_boilerplate(sqlite3 *h, long long page_id, const char *host, con
     if (sqlite3_prepare_v2(h,
         "SELECT id, text FROM passage WHERE page_id=?", -1, &st, NULL) != SQLITE_OK) return 0;
     sqlite3_bind_int64(st, 1, page_id);
-    typedef struct { long long id; char text[512]; int drop; } prow_t;
+    typedef struct { long long id; char text[2048]; int drop; } prow_t;
     prow_t rows[256]; int nr = 0;
     while (sqlite3_step(st) == SQLITE_ROW && nr < 256) {
         rows[nr].id = sqlite3_column_int64(st, 0);

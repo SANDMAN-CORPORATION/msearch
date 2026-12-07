@@ -61,9 +61,10 @@ static char *normalize_media_type(const char *ct) {
 
 /* Resolve host and pin to the first acceptable public address.
    Fills `resolve` (host:port:ip) for CURLOPT_RESOLVE. Returns 0 ok, -1 on failure. */
-static int resolve_and_pin(const char *host, const char *scheme,
-                           char *resolve, size_t rcap,
-                           char *err, size_t errsz) {
+static int resolve_and_pin(const char *host, const char *scheme, int port,
+                            char *resolve, size_t rcap,
+                            char *err, size_t errsz) {
+    if (port <= 0) port = (strcmp(scheme, "https") == 0) ? 443 : 80;
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
@@ -89,8 +90,7 @@ static int resolve_and_pin(const char *host, const char *scheme,
             if ((a6->s6_addr[0]&0xfe)==0xfc) continue;
             inet_ntop(AF_INET6, a6, ip, sizeof ip);
         } else continue;
-        snprintf(resolve, rcap, "%s:%s:%s",
-                 host, strcmp(scheme,"https")==0?"443":"80", ip);
+        snprintf(resolve, rcap, "%s:%d:%s", host, port, ip);
         pinned = 1; break;
     }
     freeaddrinfo(res);
@@ -139,21 +139,26 @@ static int do_fetch(const char *url, fetch_result_t *out,
         if (curl_url_set(u, CURLUPART_URL, cur_url, 0) != CURLUE_OK) {
             curl_url_cleanup(u); snprintf(err, errsz, "malformed url"); return -1;
         }
-        char scheme[16] = {0}, host[256] = {0};
-        char *hs = NULL, *hh = NULL;
-        if (curl_url_get(u, CURLUPART_SCHEME, &hs, 0) == CURLUE_OK && hs) { snprintf(scheme, sizeof scheme, "%s", hs); curl_free(hs); }
-        if (curl_url_get(u, CURLUPART_HOST, &hh, 0) == CURLUE_OK && hh) { snprintf(host, sizeof host, "%s", hh); curl_free(hh); }
-        curl_url_cleanup(u);
-        if (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) {
-            snprintf(err, errsz, "unsupported scheme"); return -1;
-        }
-        if (!host[0]) { snprintf(err, errsz, "missing host"); return -1; }
-        if (first) snprintf(orig_host, sizeof orig_host, "%s", host);
+    char scheme[16] = {0}, host[256] = {0}, portbuf[16] = {0};
+    char *hs = NULL, *hh = NULL;
+    if (curl_url_get(u, CURLUPART_SCHEME, &hs, 0) == CURLUE_OK && hs) { snprintf(scheme, sizeof scheme, "%s", hs); curl_free(hs); }
+    if (curl_url_get(u, CURLUPART_HOST, &hh, 0) == CURLUE_OK && hh) { snprintf(host, sizeof host, "%s", hh); curl_free(hh); }
+#ifdef CURLUPART_PORT
+    char *hp = NULL;
+    if (curl_url_get(u, CURLUPART_PORT, &hp, 0) == CURLUE_OK && hp) { snprintf(portbuf, sizeof portbuf, "%s", hp); curl_free(hp); }
+#endif
+    curl_url_cleanup(u);
+    if (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) {
+        snprintf(err, errsz, "unsupported scheme"); return -1;
+    }
+    if (!host[0]) { snprintf(err, errsz, "missing host"); return -1; }
+    if (first) snprintf(orig_host, sizeof orig_host, "%s", host);
 
-        /* SSRF: resolve and pin to first acceptable public address (every hop). */
-        char resolve[512] = {0};
-        if (resolve_and_pin(host, scheme, resolve, sizeof resolve, err, errsz) != 0)
-            return -1;
+    /* SSRF: resolve and pin to first acceptable public address (every hop). */
+    int port = portbuf[0] ? atoi(portbuf) : 0;
+    char resolve[512] = {0};
+    if (resolve_and_pin(host, scheme, port, resolve, sizeof resolve, err, errsz) != 0)
+        return -1;
 
         buf_t hop = {0}; hop.max = max_bytes;
         CURL *c = curl_easy_init();

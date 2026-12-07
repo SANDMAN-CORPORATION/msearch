@@ -42,15 +42,12 @@ static int tokenize(const char *q, char terms[][64], int max) {
 
 static int overlap(const char *text, char terms[][64], int nt) {
     if (!text || nt <= 0) return 0;
+    /* Tokenize text into whole words and count term hits by boundary. */
+    char tterms[64][64]; int tn = tokenize(text, tterms, 64);
     int hit = 0;
     for (int i = 0; i < nt; i++) {
-        /* case-insensitive substring */
-        const char *h = text;
-        for (; *h; h++) {
-            size_t k = 0;
-            while (h[k] && terms[i][k] &&
-                   tolower((unsigned char)h[k]) == terms[i][k]) k++;
-            if (!terms[i][k]) { hit++; break; }
+        for (int j = 0; j < tn; j++) {
+            if (strcmp(terms[i], tterms[j]) == 0) { hit++; break; }
         }
     }
     return hit;
@@ -58,12 +55,11 @@ static int overlap(const char *text, char terms[][64], int nt) {
 
 static int has_negation(const char *text) {
     static const char *cues[] = {"not","no","never","without","contrary","reject","deny","false", NULL};
-    for (int i = 0; cues[i]; i++) {
-        const char *h = text;
-        for (; *h; h++) {
-            size_t k = 0;
-            while (h[k] && cues[i][k] && tolower((unsigned char)h[k]) == cues[i][k]) k++;
-            if (!cues[i][k]) return 1;
+    if (!text) return 0;
+    char tterms[128][64]; int tn = tokenize(text, tterms, 128);
+    for (int i = 0; i < tn; i++) {
+        for (int c = 0; cues[c]; c++) {
+            if (strcmp(tterms[i], cues[c]) == 0) return 1;
         }
     }
     return 0;

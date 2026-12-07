@@ -7,11 +7,13 @@
 #include "intensity.h"
 #include "ms_compat.h"
 #include "ms_log.h"
+#include "json.h"
 #include "jsmn.h"
+#include "url.h"
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <signal.h>
 #include <time.h>
@@ -88,9 +90,28 @@ int read_request(int fd, char *req, size_t cap,
         memcpy(query, q + 1, ql); query[ql] = 0;
     }
 
-    long content_len = 0;
-    const char *cl = find_ci(req, "content-length:");
-    if (cl) content_len = strtol(cl + 15, NULL, 10);
+    /* Reject unsupported transfer encodings (no chunked support). */
+    const char *te = find_ci(req, "transfer-encoding:");
+    if (te) {
+        /* skip whitespace */
+        const char *p = te + 18;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, "identity", 8) != 0) return -1;
+    }
+    /* Reject duplicate/conflicting Content-Length. */
+    long content_len = 0; int have_cl = 0;
+    const char *search = req;
+    int cl_count = 0;
+    const char *cl;
+    while ((cl = find_ci(search, "content-length:")) != NULL) {
+        cl_count++;
+        long v = strtol(cl + 15, NULL, 10);
+        if (cl_count == 1) { content_len = v; have_cl = 1; }
+        else if (v != content_len) return -1;
+        search = cl + 15;
+        if (search >= req + hdr_len) break;
+    }
+    if (!have_cl) content_len = 0;
     if (content_len < 0) content_len = 0;
     if (content_len > MAX_BODY) return -2;
 
@@ -109,42 +130,9 @@ int read_request(int fd, char *req, size_t cap,
     return 0;
 }
 
-/* ---------- minimal top-level JSON field extraction (jsmn) ---------- */
+/* ---------- JSON helpers (jsmn traversal) ---------- */
 
-int jget(const char *js, size_t len, const char *key, char *out, size_t cap) {
-    out[0] = 0;
-    jsmn_parser pr;
-    jsmn_init(&pr);
-    int n = jsmn_parse(&pr, js, len, NULL, 0);
-    if (n <= 0) return 0;
-    jsmntok_t *toks = calloc((size_t)n, sizeof *toks);
-    if (!toks) return 0;
-    jsmn_init(&pr);
-    if (jsmn_parse(&pr, js, len, toks, (unsigned int)n) <= 0) { free(toks); return 0; }
-    int found = 0;
-    if (toks[0].type == JSMN_OBJECT) {
-        int i = 1, end = 1 + toks[0].size;
-        size_t klen = strlen(key);
-        while (i + 1 < end && i + 1 < n) {
-            jsmntok_t *k = &toks[i], *v = &toks[i + 1];
-            i += 2;
-            if (v->type == JSMN_OBJECT || v->type == JSMN_ARRAY) i += v->size;
-            if (k->type == JSMN_STRING && (size_t)(k->end - k->start) == klen &&
-                strncmp(js + k->start, key, klen) == 0) {
-                if (v->type == JSMN_STRING || v->type == JSMN_PRIMITIVE) {
-                    size_t vl = (size_t)(v->end - v->start);
-                    if (vl >= cap) vl = cap - 1;
-                    memcpy(out, js + v->start, vl);
-                    out[vl] = 0;
-                    found = 1;
-                }
-                break;
-            }
-        }
-    }
-    free(toks);
-    return found;
-}
+/* json_span and jget are provided by src/json.c. */
 
 static long jget_long(const char *js, size_t len, const char *key, long dflt) {
     char b[64];
@@ -170,28 +158,50 @@ static void json_escape(const char *src, char *out, size_t cap) {
     out[o] = 0;
 }
 
+static void write_all(int fd, const void *buf, size_t n) {
+    const char *p = buf;
+    size_t left = n;
+    while (left > 0) {
+        ssize_t w = write(fd, p, left);
+        if (w <= 0) break;
+        p += w; left -= (size_t)w;
+    }
+}
+
 static void send_json(int fd, int code, const char *status, const char *body) {
     char hdr[256];
     int hl = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
         code, status, strlen(body));
-    write(fd, hdr, (size_t)hl);
-    write(fd, body, strlen(body));
+    write_all(fd, hdr, (size_t)hl);
+    write_all(fd, body, strlen(body));
 }
 
 /* ---------- handlers ---------- */
 
 static void handle_crawl_post(int fd, const char *mem_path, const char *body, size_t blen) {
-    char url[1024] = {0}, scope[16] = "host";
+    char url[1024] = {0}, scope[16] = "host", canon[1024] = {0};
     jget(body, blen, "url", url, sizeof url);
     if (!url[0]) { send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing url\"}"); return; }
+    if (url_canonicalize(url, canon, sizeof canon) != 0) { send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid url\"}"); return; }
     long depth = jget_long(body, blen, "depth", 4);
     long max_pages = jget_long(body, blen, "max_pages", 500);
     jget(body, blen, "scope", scope, sizeof scope);
+    if (strcmp(scope, "host") != 0 && strcmp(scope, "domain") != 0 && strcmp(scope, "external") != 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid scope\"}"); return;
+    }
+    /* Derive scope_value from the canonical URL. */
+    char scope_value[256] = {0};
+    const char *p = strstr(canon, "://");
+    if (p) { p += 3; const char *q = p; while (*q && *q != '/' && *q != ':' && *q != '?') q++; size_t hl = (size_t)(q - p); if (hl >= sizeof scope_value) hl = sizeof scope_value - 1; memcpy(scope_value, p, hl); scope_value[hl] = 0; }
+    char sv[256] = {0};
+    if (strcmp(scope, "host") == 0) snprintf(sv, sizeof sv, "%s", scope_value);
+    else if (strcmp(scope, "domain") == 0) url_registrable_domain(scope_value, sv, sizeof sv);
+    /* external -> empty scope_value */
 
     ms_db_t *db = NULL;
     if (db_corpus_open_rw(mem_path, &db) != 0) { send_json(fd, 500, "Internal Server Error", "{\"ok\":false}"); return; }
-    frontier_enqueue_scoped(db, url, 0, 1000000.0, scope, NULL);
+    frontier_enqueue_scoped(db, canon, 0, 1000000.0, scope, sv);
     db_close(db);
 
 #ifndef _WIN32
@@ -214,9 +224,19 @@ static void handle_crawl_post(int fd, const char *mem_path, const char *body, si
         crawl_drain(&cfg, NULL, NULL, NULL);
         _exit(0);
     }
+#else
+    /* Windows: synchronous drain with budget cap. */
+    {
+        crawl_cfg_t cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.max_depth = (int)depth;
+        cfg.max_pages = (int)max_pages;
+        cfg.scope = scope;
+        crawl_drain(&cfg, NULL, NULL, NULL);
+    }
 #endif
     char eurl[2048], escope[64], resp[4300];
-    json_escape(url, eurl, sizeof eurl);
+    json_escape(canon, eurl, sizeof eurl);
     json_escape(scope, escope, sizeof escope);
     int rl = snprintf(resp, sizeof resp,
         "{\"ok\":true,\"url\":\"%s\",\"depth\":%ld,\"max_pages\":%ld,\"scope\":\"%s\"}",
@@ -310,28 +330,32 @@ static int json_last_user(const char *js, size_t len, char *out, size_t cap) {
     if (!t) return 0;
     jsmn_init(&pr);
     if (jsmn_parse(&pr, js, len, t, (unsigned int)n) <= 0) { free(t); return 0; }
-    int i = 1, end = 1 + t[0].size, msgs = -1;
-    while (i + 1 < end && i + 1 < n) {
+    int i = 1, msgs = -1;
+    int members = (t[0].type == JSMN_OBJECT) ? t[0].size : 0;
+    for (int m = 0; m < members && i + 1 < n; m++) {
         jsmntok_t *k = &t[i], *v = &t[i + 1];
-        i += 2;
-        if (v->type == JSMN_OBJECT || v->type == JSMN_ARRAY) i += v->size;
+        int advance = 2;
+        if (v->type == JSMN_OBJECT || v->type == JSMN_ARRAY) advance += v->size;
         if (k->type == JSMN_STRING && (size_t)(k->end - k->start) == 8 &&
-            strncmp(js + k->start, "messages", 8) == 0) { msgs = i - 1; break; }
+            strncmp(js + k->start, "messages", 8) == 0) { msgs = i; }
+        i += advance;
+        if (msgs >= 0) break;
     }
     int found = 0;
     if (msgs >= 0 && msgs < n) {
-        int ai = msgs + 1, aend = msgs + 1 + t[msgs].size;
+        int ai = msgs + 1;
+        int aend = msgs + json_span(t, n, msgs);
         while (ai < aend && ai < n) {
-            jsmntok_t *obj = &t[ai];
-            int oi = ai + 1, oend = ai + 1 + obj->size;
-            ai = oend;
+            int ospan = json_span(t, n, ai);
+            int oi = ai + 1;
+            int oend = ai + ospan;
+            ai += ospan;
             const char *role = NULL; size_t rl = 0;
             const char *content = NULL; size_t cl = 0;
             int j = oi;
-            while (j + 1 < oend && j + 1 < n) {
+            while (j < oend && j < n) {
                 jsmntok_t *k = &t[j], *v = &t[j + 1];
-                j += 2;
-                if (v->type == JSMN_OBJECT || v->type == JSMN_ARRAY) j += v->size;
+                int vspan = json_span(t, n, j + 1);
                 if (k->type == JSMN_STRING) {
                     size_t kl = (size_t)(k->end - k->start);
                     if (kl == 4 && strncmp(js + k->start, "role", 4) == 0 && v->type == JSMN_STRING) {
@@ -340,11 +364,16 @@ static int json_last_user(const char *js, size_t len, char *out, size_t cap) {
                         content = js + v->start; cl = (size_t)(v->end - v->start);
                     }
                 }
+                j += 1 + vspan; /* key (1) + value span */
+                if (j <= oi) break;
             }
             if (role && rl == 4 && strncmp(role, "user", 4) == 0 && content) {
-                if (cl >= cap) cl = cap - 1;
-                memcpy(out, content, cl);
-                out[cl] = 0;
+                if (!json_decode_string(content, cl, out, cap)) {
+                    size_t c2 = cl;
+                    if (c2 >= cap) c2 = cap - 1;
+                    memcpy(out, content, c2);
+                    out[c2] = 0;
+                }
                 found = 1;
             }
         }
@@ -538,11 +567,9 @@ int http_serve(const char *mem_path, int port, volatile int *cancel) {
     while (!g_stop) {
         int c = accept(srv, NULL, NULL);
         if (c < 0) continue;
-#ifndef _WIN32
         /* Bounded wait so a slow client cannot block the server indefinitely. */
         struct timeval tv; tv.tv_sec = 5; tv.tv_usec = 0;
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
-#endif
         handle(c, db, provider, mem_path);
         close(c);
     }

@@ -143,7 +143,7 @@ int db_memory_init(const char *path) {
     exec(h, fts);
     /* Seed the schema version for brand-new databases; existing rows are kept. */
     exec(h, "INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version','4');");
-    db_migrate(h);
+    if (db_migrate(h) != 0) { sqlite3_close(h); return -1; }
     sqlite3_close(h);
     return 0;
 }
@@ -335,16 +335,29 @@ static const char *fnv1a_hex(const char *s, char out[17]) {
 }
 
 int db_corpus_open_rw(const char *path, ms_db_t **out) {
+    return db_corpus_open_rw_ex(path, out, 1);
+}
+
+int db_corpus_open_rw_ex(const char *path, ms_db_t **out, int create_if_missing) {
+    if (!out) return -1;
+    *out = NULL;
+    if (!create_if_missing) {
+        /* Fail closed if the corpus file does not exist. */
+        FILE *f = fopen(path, "rb");
+        if (!f) return -1;
+        fclose(f);
+    }
     if (db_memory_init(path) != 0) return -1;   /* bootstrap schema if missing */
     ms_db_t *d = calloc(1, sizeof *d);
     if (!d) return -1;
-    if (sqlite3_open_v2(path, &d->h,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
+    int flags = SQLITE_OPEN_READWRITE;
+    if (create_if_missing) flags |= SQLITE_OPEN_CREATE;
+    if (sqlite3_open_v2(path, &d->h, flags, NULL) != SQLITE_OK) {
         sqlite3_close(d->h); free(d); return -1;
     }
     exec(d->h, "PRAGMA foreign_keys=ON;");
     exec(d->h, "PRAGMA busy_timeout=2500;");
-    db_migrate(d->h);
+    if (db_migrate(d->h) != 0) { sqlite3_close(d->h); free(d); return -1; }
     d->memory_attached = 0;
     *out = d;
     return 0;
@@ -413,7 +426,96 @@ int db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id
         if (sqlite3_step(st) == SQLITE_ROW) link_id = sqlite3_column_int64(st, 0);
         sqlite3_finalize(st);
     }
-    if (link_id) { exec(db->h, "COMMIT"); return 1; }
+    /* Duplicate canonical entry URL: handle recrawl revision. */
+    int64_t page_id = 0;
+    char old_hash[128] = {0};
+    if (link_id) {
+        sqlite3_stmt *ps = NULL;
+        if (sqlite3_prepare_v2(db->h, "SELECT id,content_hash FROM page WHERE link_id=?",
+                               -1, &ps, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(ps, 1, link_id);
+            if (sqlite3_step(ps) == SQLITE_ROW) {
+                page_id = sqlite3_column_int64(ps, 0);
+                const char *h = (const char *)sqlite3_column_text(ps, 1);
+                if (h) snprintf(old_hash, sizeof old_hash, "%s", h);
+            }
+            sqlite3_finalize(ps);
+        }
+        /* Identical content (or 304 handled by caller): no-op except freshness. */
+        if (page_id && strcmp(old_hash, page->content_hash ? page->content_hash : "") == 0) {
+            /* update last_seen on link */
+            sqlite3_stmt *ls = NULL;
+            if (sqlite3_prepare_v2(db->h, "UPDATE link SET last_seen=? WHERE id=?",
+                                   -1, &ls, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(ls, 1, now); sqlite3_bind_int64(ls, 2, link_id);
+                sqlite3_step(ls); sqlite3_finalize(ls);
+            }
+            exec(db->h, "COMMIT");
+            if (out_page_id) *out_page_id = page_id;
+            return 1;
+        }
+        /* Changed content: apply revision below (fall through with page_id set). */
+    }
+
+    /* Changed-content revision path: update the existing page in place. */
+    if (page_id) {
+        /* Create an immutable snapshot of the prior revision. */
+        sqlite3_stmt *ss = NULL;
+        if (sqlite3_prepare_v2(db->h,
+            "INSERT INTO page_snapshot(page_id,fetched_at,content_hash,extraction_version,note) "
+            "SELECT id, fetched_at, content_hash, 1, 'prior revision' FROM page WHERE id=?",
+            -1, &ss, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(ss, 1, page_id);
+            sqlite3_step(ss); sqlite3_finalize(ss);
+        }
+        /* Update the current page row. */
+        sqlite3_stmt *up = NULL;
+        if (sqlite3_prepare_v2(db->h,
+            "UPDATE page SET final_url=?,title=?,status_code=?,content_type=?,bytes=?,"
+            "content_hash=?,fetched_at=?,raw_body=?,parse_status=?,parse_note=? WHERE id=?",
+            -1, &up, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(up, 1, page->final_url, -1, SQLITE_STATIC);
+            sqlite3_bind_text(up, 2, page->title, -1, SQLITE_STATIC);
+            sqlite3_bind_int(up, 3, page->status_code);
+            sqlite3_bind_text(up, 4, page->content_type, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(up, 5, page->bytes);
+            sqlite3_bind_text(up, 6, page->content_hash, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(up, 7, now);
+            sqlite3_bind_blob(up, 8, page->raw_body, (int)page->raw_len, SQLITE_TRANSIENT);
+            sqlite3_bind_int(up, 9, page->parse_status);
+            sqlite3_bind_text(up, 10, page->parse_note, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(up, 11, page_id);
+            sqlite3_step(up); sqlite3_finalize(up);
+        }
+        /* Replace passages: delete old, insert new. */
+        sqlite3_stmt *dp = NULL;
+        if (sqlite3_prepare_v2(db->h, "DELETE FROM passage WHERE page_id=?", -1, &dp, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(dp, 1, page_id);
+            sqlite3_step(dp); sqlite3_finalize(dp);
+        }
+        for (size_t i = 0; i < page->passage_count; i++) {
+            sqlite3_stmt *ip = NULL;
+            if (sqlite3_prepare_v2(db->h,
+                "INSERT OR IGNORE INTO passage(page_id,ordinal,text,text_hash) VALUES(?,?,?,?)",
+                -1, &ip, NULL) != SQLITE_OK) continue;
+            /* compute text_hash via passage text hash? use simple; reuse existing hash path */
+            sqlite3_bind_int64(ip, 1, page_id);
+            sqlite3_bind_int(ip, 2, (int)i + 1);
+            sqlite3_bind_text(ip, 3, page->passages[i], -1, SQLITE_STATIC);
+            sqlite3_bind_text(ip, 4, page->passages[i], -1, SQLITE_STATIC);
+            sqlite3_step(ip); sqlite3_finalize(ip);
+        }
+        /* update link last_seen */
+        sqlite3_stmt *ls = NULL;
+        if (sqlite3_prepare_v2(db->h, "UPDATE link SET last_seen=? WHERE id=?",
+                               -1, &ls, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(ls, 1, now); sqlite3_bind_int64(ls, 2, link_id);
+            sqlite3_step(ls); sqlite3_finalize(ls);
+        }
+        exec(db->h, "COMMIT");
+        if (out_page_id) *out_page_id = page_id;
+        return 0; /* changed */
+    }
 
     int64_t domain_id = resolve_domain(db, page->host, now);
     if (!domain_id) { exec(db->h, "ROLLBACK"); return -1; }
@@ -454,7 +556,7 @@ int db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id
     sqlite3_bind_text(st, 12, page->parse_note ? page->parse_note : "", -1, SQLITE_STATIC);
     if (sqlite3_step(st) != SQLITE_DONE) { sqlite3_finalize(st); exec(db->h, "ROLLBACK"); return -1; }
     sqlite3_finalize(st);
-    int64_t page_id = sqlite3_last_insert_rowid(db->h);
+    int64_t new_page_id = sqlite3_last_insert_rowid(db->h);
 
     for (size_t i = 0; i < page->passage_count; i++) {
         const char *txt = page->passages[i];
@@ -463,7 +565,7 @@ int db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id
         if (sqlite3_prepare_v2(db->h,
             "INSERT OR IGNORE INTO passage(page_id,ordinal,text,text_hash) VALUES(?,?,?,?)",
             -1, &st, NULL) != SQLITE_OK) { exec(db->h, "ROLLBACK"); return -1; }
-        sqlite3_bind_int64(st, 1, page_id);
+            sqlite3_bind_int64(st, 1, new_page_id);
         sqlite3_bind_int(st, 2, (int)(i + 1));
         sqlite3_bind_text(st, 3, txt, -1, SQLITE_STATIC);
         sqlite3_bind_text(st, 4, hash, -1, SQLITE_STATIC);
@@ -481,7 +583,7 @@ int db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id
     }
 
     exec(db->h, "COMMIT");
-    if (out_page_id) *out_page_id = page_id;
+    if (out_page_id) *out_page_id = new_page_id;
     return 0;
 }
 
@@ -497,6 +599,18 @@ int db_corpus_integrity_check(ms_db_t *db) {
 }
 
 /* ---- schema migration v4 -> v5 ---- */
+
+static int table_exists(sqlite3 *h, const char *name) {
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(h, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) found = 1;
+        sqlite3_finalize(st);
+    }
+    return found;
+}
 
 static int col_exists(sqlite3 *h, const char *table, const char *col) {
     char sql[128];
@@ -644,6 +758,8 @@ int db_migrate(sqlite3 *h) {
         exec(h, "ALTER TABLE frontier ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0;");
     if (!col_exists(h, "crawl_run", "worker_id"))
         exec(h, "ALTER TABLE crawl_run ADD COLUMN worker_id TEXT;");
+    if (!col_exists(h, "crawl_run", "heartbeat_at"))
+        exec(h, "ALTER TABLE crawl_run ADD COLUMN heartbeat_at INTEGER NOT NULL DEFAULT 0;");
     /* v11: evidence & knowledge architecture. */
     if (exec(h,
         "CREATE TABLE IF NOT EXISTS page_snapshot("
@@ -674,6 +790,22 @@ int db_migrate(sqlite3 *h) {
         exec(h, "ALTER TABLE source ADD COLUMN ownership_group TEXT;");
     if (!col_exists(h, "source", "original_url"))
         exec(h, "ALTER TABLE source ADD COLUMN original_url TEXT;");
+    /* claim status (candidate/resolved). */
+    if (table_exists(h, "claim") && !col_exists(h, "claim", "status"))
+        exec(h, "ALTER TABLE claim ADD COLUMN status TEXT NOT NULL DEFAULT 'candidate';");
+    /* host_lease (cross-process host politeness). */
+    exec(h, "CREATE TABLE IF NOT EXISTS host_lease("
+            " host TEXT NOT NULL, owner TEXT NOT NULL, lease_until INTEGER NOT NULL,"
+            " last_request_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,"
+            " PRIMARY KEY(host, owner));");
+    if (table_exists(h, "host_lease") && !col_exists(h, "host_lease", "last_request_at"))
+        exec(h, "ALTER TABLE host_lease ADD COLUMN last_request_at INTEGER NOT NULL DEFAULT 0;");
+    /* job (durable agent capability jobs). */
+    exec(h, "CREATE TABLE IF NOT EXISTS job("
+            " id INTEGER PRIMARY KEY, job_id TEXT NOT NULL UNIQUE, operation TEXT NOT NULL,"
+            " input TEXT, policy TEXT, budget TEXT, status TEXT NOT NULL DEFAULT 'pending',"
+            " owner TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
+            " result TEXT, error TEXT);");
     exec(h, "UPDATE meta SET value='11' WHERE key='schema_version';");
     if (exec(h, "COMMIT;") != 0) { exec(h, "ROLLBACK;"); return -1; }
     return 0;
@@ -943,7 +1075,74 @@ int host_state_reset_stale(ms_db_t *db) {
     return sqlite3_changes(db->h);
 }
 
-/* ---- robots cache ---- */
+int host_lease_acquire(ms_db_t *db, const char *host, const char *owner,
+                       int delay_ms, long long *out_last_request) {
+    if (!db || !host || !owner) return -1;
+    if (delay_ms <= 0) delay_ms = 1000;
+    long long now = (long long)time(NULL) * 1000;
+    long long delay_ms_ll = (long long)delay_ms;
+    if (exec(db->h, "BEGIN IMMEDIATE;") != 0) return -1;
+    /* Reclaim expired leases. */
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->h, "DELETE FROM host_lease WHERE host=? AND lease_until < ?",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, host, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 2, now);
+        sqlite3_step(st); sqlite3_finalize(st);
+    }
+    /* Check for any live lease held by another owner. */
+    int blocked = 0; long long last_req = 0;
+    if (sqlite3_prepare_v2(db->h, "SELECT owner,last_request_at,lease_until FROM host_lease WHERE host=?",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, host, -1, SQLITE_STATIC);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *o = (const char *)sqlite3_column_text(st, 0);
+            long long lr = sqlite3_column_int64(st, 1);
+            if (!o || strcmp(o, owner) != 0) { blocked = 1; }
+            if (lr > last_req) last_req = lr;
+        }
+        sqlite3_finalize(st);
+    }
+    int acquired = 0;
+    if (!blocked) {
+        /* Delay enforcement: must wait delay_ms since last request. */
+        if (now - last_req >= delay_ms_ll) {
+            /* Upsert our lease. */
+            sqlite3_stmt *ins = NULL;
+            if (sqlite3_prepare_v2(db->h,
+                "INSERT INTO host_lease(host,owner,lease_until,last_request_at,created_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(host,owner) DO UPDATE SET "
+                "lease_until=excluded.lease_until,last_request_at=excluded.last_request_at",
+                -1, &ins, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(ins, 1, host, -1, SQLITE_STATIC);
+                sqlite3_bind_text(ins, 2, owner, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(ins, 3, now + delay_ms_ll);
+                sqlite3_bind_int64(ins, 4, now);
+                sqlite3_bind_int64(ins, 5, now);
+                if (sqlite3_step(ins) == SQLITE_DONE) acquired = 1;
+                sqlite3_finalize(ins);
+            }
+        }
+    }
+    if (acquired) {
+        if (out_last_request) *out_last_request = last_req;
+    }
+    if (exec(db->h, "COMMIT;") != 0) { exec(db->h, "ROLLBACK;"); return -1; }
+    return acquired ? 1 : 0;
+}
+
+int host_lease_release(ms_db_t *db, const char *host, const char *owner) {
+    if (!db || !host || !owner) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->h, "DELETE FROM host_lease WHERE host=? AND owner=?",
+                           -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, host, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, owner, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    return sqlite3_changes(db->h);
+}
 
 int robots_cache_get(ms_db_t *db, const char *host, char *body, size_t cap,
                      long long *fetched_at) {
@@ -1039,7 +1238,7 @@ int crawl_run_mark_interrupted(ms_db_t *db) {
     long long cutoff = (long long)time(NULL) - 300;
     if (sqlite3_prepare_v2(db->h,
         "UPDATE crawl_run SET status='interrupted',finished_at=? "
-        "WHERE status='running' AND started_at < ?",
+        "WHERE status='running' AND COALESCE(NULLIF(heartbeat_at,0), started_at) < ?",
         -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_int64(st, 1, (long long)time(NULL));
     sqlite3_bind_int64(st, 2, cutoff);

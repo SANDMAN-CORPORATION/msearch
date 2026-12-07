@@ -116,7 +116,7 @@ static const char *last_dot_before(const char *start, const char *p) {
 void url_registrable_domain(const char *host, char *out, size_t outsz) {
     if (!host || !out || outsz == 0) return;
 #ifdef HAVE_LIBPSL
-    const char *d = psl_registrable_domain(host);
+    const char *d = psl_registrable_domain(psl_builtin(), host);
     if (d && d[0]) { snprintf(out, outsz, "%s", d); return; }
 #endif
     /* Fallback: fail closed (return full host) unless a registrable domain is

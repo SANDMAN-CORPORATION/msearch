@@ -28,6 +28,7 @@ SRC := src/main.c src/agent.c src/agent_cap.c src/protocol.c src/query.c src/ran
        src/extract/classify.c src/extract/extract.c src/extract/links.c \
        src/evidence/claims.c src/evidence/gate.c \
        src/relation/fingerprints.c src/model/provider.c src/server/http.c \
+       src/json.c \
        src/export/formats.c src/query/overview.c src/render/chart.c src/tui/app.c \
        src/core/update.c src/core/net.c src/core/ollama.c \
        src/core/semantics.c src/core/crawl.c src/core/report.c \

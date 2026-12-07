@@ -537,7 +537,7 @@ int agent_run(agent_t *a, const agent_request_t *req,
             total_passages, ev.n_support, ev.n_contradict, ev.independent_groups,
             ev.sufficient ? "true" : "false", ev.contradictory ? "true" : "false");
         emit(emit_fn, emit_ctx, "evidence_updated", evc);
-        investigate_status = ev.sufficient ? "answered" : "insufficient_evidence";
+        investigate_status = ev.sufficient ? "evidence_sufficient" : "insufficient_evidence";
     }
 
     for (size_t bi = 0; bi < nblocks; bi++) free(blocks[bi].rows);
@@ -560,7 +560,7 @@ int agent_run(agent_t *a, const agent_request_t *req,
             ev.n_support, ev.n_contradict, ev.independent_groups,
             ev.sufficient ? "true" : "false", ev.contradictory ? "true" : "false");
         emit(emit_fn, emit_ctx, "claim_scored", cs);
-        final_status = ev.sufficient ? "answered" : "insufficient_evidence";
+        final_status = ev.sufficient ? "evidence_sufficient" : "insufficient_evidence";
     }
 
     const char *status;
