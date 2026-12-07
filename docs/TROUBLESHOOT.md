@@ -27,7 +27,8 @@ Use `--yes` to auto-confirm (scripts/CI). Declining returns the manual `run:` co
 - Provider fails → next provider; offline → native FTS; cache miss → fetch.
 - Empty results → hint to `msearch add <url>` / `msearch crawl <url>`.
 
-## Diagnostics
-`msearch doctor` — tools, corpus, provider, grammars, LSP, msearch.
-`msearch cache status|clear` — result cache (24h TTL).
-`msearch crawl --status` — frontier + last crawl run + worker liveness.
+## SSRF / redirect policy
+- Redirects are same-host only by default. HTTPS→HTTP downgrades are rejected
+  unless `MSEARCH_ALLOW_HTTP_DOWNGRADE=1` is set (logs a warning when allowed).
+- URL userinfo (`user:pass@host`) is rejected. Non-globally-routable addresses
+  (private, loopback, link-local, multicast, reserved) are blocked.

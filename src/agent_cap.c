@@ -12,6 +12,9 @@
 #include <string.h>
 #include <time.h>
 
+#define MSEARCH_CAP_PROTOCOL_VERSION "1.0"
+#define MSEARCH_CAP_SCHEMA_VERSION "1"
+
 const char *agent_cap_op_name(ms_cap_op_t op) {
     switch (op) {
         case MS_CAP_SEARCH: return "search";
@@ -20,6 +23,9 @@ const char *agent_cap_op_name(ms_cap_op_t op) {
         case MS_CAP_FETCH: return "fetch";
         case MS_CAP_CRAWL: return "crawl";
         case MS_CAP_JOB_STATUS: return "job_status";
+        case MS_CAP_JOB_CANCEL: return "job_cancel";
+        case MS_CAP_JOB_RESUME: return "job_resume";
+        case MS_CAP_JOB_RESULT: return "job_result";
         case MS_CAP_RETRIEVAL: return "retrieval";
         case MS_CAP_EVIDENCE: return "evidence";
         case MS_CAP_EXPLANATION: return "explanation";
@@ -115,7 +121,7 @@ static int run_agent_mode(agent_t *a, const agent_cap_request_t *req, ms_mode_t 
     bridge_t b = { emit, ctx, {0} };
     snprintf(b.id, sizeof b.id, "%s", id);
     int rc = agent_run(a, &ar, bridge_fn, &b);
-    emit_ev(emit, ctx, id, "cap_completed", "{}");
+    emit_ev(emit, ctx, id, "cap_completed", "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
     return rc;
 }
 
@@ -125,7 +131,8 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
     char id[80];
     snprintf(id, sizeof id, "%s:%s",
              req->request_id[0] ? req->request_id : "cap", agent_cap_op_name(req->op));
-    emit_ev(emit, ctx, id, "cap_started", "{}");
+    emit_ev(emit, ctx, id, "cap_started",
+            "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
 
     ms_db_t *db = agent_db(a);
     char buf[2048];
@@ -137,8 +144,22 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
             return run_agent_mode(a, req, MS_MODE_INVESTIGATE, emit, ctx, id);
         case MS_CAP_RESEARCH:
             return run_agent_mode(a, req, MS_MODE_RESEARCH, emit, ctx, id);
-        case MS_CAP_EXPLANATION:
-            return run_agent_mode(a, req, MS_MODE_RANK, emit, ctx, id);
+        case MS_CAP_EXPLANATION: {
+            input_str(req, buf, sizeof buf);
+            char q[512]; json_escape(buf, q, sizeof q);
+            snprintf(buf, sizeof buf,
+                "{\"query\":\"%s\",\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\","
+                "\"schema_version\":\"" MSEARCH_CAP_SCHEMA_VERSION "\","
+                "\"ranking_factors\":[\"bm25\",\"source_diversity\","
+                "\"host_filter\",\"collection_scope\",\"boilerplate_penalty\"],"
+                "\"filters\":{\"include_hosts\":%zu,\"exclude_hosts\":%zu},"
+                "\"evidence_links\":[],"
+                "\"note\":\"deterministic ranking; no LLM involvement\"}",
+                q, req->include_hosts_count, req->exclude_hosts_count);
+            emit_ev(emit, ctx, id, "explanation_result", buf);
+            emit_ev(emit, ctx, id, "cap_completed", "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\",\"schema_version\":\"" MSEARCH_CAP_SCHEMA_VERSION "\"}");
+            return 0;
+        }
 
         case MS_CAP_RETRIEVAL: {
             search_provider_t *p = agent_provider(a);
@@ -156,7 +177,7 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
             rsink_t rs = { emit, ctx, {0} };
             snprintf(rs.id, sizeof rs.id, "%s", id);
             int rc = p->execute(p, &sr, rsink, &rs);
-            emit_ev(emit, ctx, id, "cap_completed", "{}");
+            emit_ev(emit, ctx, id, "cap_completed", "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
             return rc;
         }
 
@@ -184,14 +205,32 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
                 u, (long)fr.status_code, ct, (size_t)fr.body_len, hash, textbuf);
             emit_ev(emit, ctx, id, "fetch_result", buf);
             fetch_result_free(&fr);
-            emit_ev(emit, ctx, id, "cap_completed", "{}");
+            emit_ev(emit, ctx, id, "cap_completed", "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
             return 0;
         }
 
         case MS_CAP_CRAWL: {
             input_str(req, buf, sizeof buf);
-            /* Persist a durable job row. */
+            /* Idempotency: reuse existing job for the same input URL. */
             sqlite3 *h = db_handle(db);
+            sqlite3_stmt *lk = NULL;
+            char existing_job[128] = {0};
+            if (sqlite3_prepare_v2(h, "SELECT job_id FROM job WHERE input=? AND operation='crawl' LIMIT 1",
+                                   -1, &lk, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(lk, 1, buf, -1, SQLITE_STATIC);
+                if (sqlite3_step(lk) == SQLITE_ROW) {
+                    const char *jid = (const char *)sqlite3_column_text(lk, 0);
+                    if (jid) snprintf(existing_job, sizeof existing_job, "%s", jid);
+                }
+                sqlite3_finalize(lk);
+            }
+            if (existing_job[0]) {
+                char cbuf[256];
+                snprintf(cbuf, sizeof cbuf, "{\"job_id\":\"%s\",\"rc\":0,\"idempotent\":true,\"protocol_version\":\"%s\"}", existing_job, MSEARCH_CAP_PROTOCOL_VERSION);
+                emit_ev(emit, ctx, id, "cap_completed", cbuf);
+                return 0;
+            }
+            /* Persist a durable job row. */
             sqlite3_stmt *js = NULL;
             long long job_row = 0;
             if (sqlite3_prepare_v2(h,
@@ -231,7 +270,7 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
                 }
             }
             char cbuf[256];
-            snprintf(cbuf, sizeof cbuf, "{\"job_id\":\"%s\",\"rc\":%d}", id, rc);
+            snprintf(cbuf, sizeof cbuf, "{\"job_id\":\"%s\",\"rc\":%d,\"protocol_version\":\"%s\"}", id, rc, MSEARCH_CAP_PROTOCOL_VERSION);
             emit_ev(emit, ctx, id, "cap_completed", cbuf);
             return rc;
         }
@@ -259,7 +298,7 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
                 snprintf(out, sizeof out, "{\"job_id\":\"%s\",\"status\":\"%s\",\"result\":%s}",
                     buf, jstatus, jresult[0] ? jresult : "null");
                 emit_ev(emit, ctx, id, "job_status", out);
-                emit_ev(emit, ctx, id, "cap_completed", "{}");
+                emit_ev(emit, ctx, id, "cap_completed", "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
                 return 0;
             }
             long p0 = frontier_count_state(db, 0), a = frontier_count_state(db, 1);
@@ -277,7 +316,51 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
                 "{\"pending\":%ld,\"active\":%ld,\"done\":%ld,\"failed\":%ld,\"skipped\":%ld,"
                 "\"workers\":%ld}", p0, a, d, f, sk, workers);
             emit_ev(emit, ctx, id, "job_status", buf);
-            emit_ev(emit, ctx, id, "cap_completed", "{}");
+            emit_ev(emit, ctx, id, "cap_completed", "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
+            return 0;
+        }
+
+        case MS_CAP_JOB_CANCEL:
+        case MS_CAP_JOB_RESUME:
+        case MS_CAP_JOB_RESULT: {
+            input_str(req, buf, sizeof buf);
+            sqlite3 *h = db_handle(db);
+            sqlite3_stmt *st = NULL;
+            const char *new_status = (req->op == MS_CAP_JOB_CANCEL) ? "cancelled" :
+                                     (req->op == MS_CAP_JOB_RESUME) ? "running" : NULL;
+            if (new_status) {
+                if (sqlite3_prepare_v2(h, "UPDATE job SET status=?,updated_at=? WHERE job_id=?",
+                                       -1, &st, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(st, 1, new_status, -1, SQLITE_STATIC);
+                    sqlite3_bind_int64(st, 2, (long long)time(NULL));
+                    sqlite3_bind_text(st, 3, buf, -1, SQLITE_STATIC);
+                    sqlite3_step(st); sqlite3_finalize(st);
+                }
+            }
+            /* get_result: fetch stored result. */
+            if (req->op == MS_CAP_JOB_RESULT) {
+                char res[1024] = "null";
+                sqlite3_stmt *r = NULL;
+                if (sqlite3_prepare_v2(h, "SELECT result FROM job WHERE job_id=?",
+                                       -1, &r, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(r, 1, buf, -1, SQLITE_STATIC);
+                    if (sqlite3_step(r) == SQLITE_ROW) {
+                        const char *rr = (const char *)sqlite3_column_text(r, 0);
+                        if (rr) snprintf(res, sizeof res, "%s", rr);
+                    }
+                    sqlite3_finalize(r);
+                }
+                char out[1280];
+                snprintf(out, sizeof out, "{\"job_id\":\"%s\",\"result\":%s}", buf, res);
+                emit_ev(emit, ctx, id, "job_result", out);
+            } else {
+                char out[256];
+                snprintf(out, sizeof out, "{\"job_id\":\"%s\",\"status\":\"%s\"}",
+                         buf, new_status ? new_status : "ok");
+                emit_ev(emit, ctx, id, "job_status", out);
+            }
+            emit_ev(emit, ctx, id, "cap_completed",
+                    "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
             return 0;
         }
 
@@ -292,13 +375,19 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
                 ev.n_support, ev.n_contradict, ev.independent_groups,
                 ev.sufficient ? "true" : "false", ev.contradictory ? "true" : "false");
             emit_ev(emit, ctx, id, "evidence_result", buf);
-            emit_ev(emit, ctx, id, "cap_completed", "{}");
+            emit_ev(emit, ctx, id, "cap_completed", "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
             return 0;
         }
 
         case MS_CAP_EXPORT: {
             sqlite3 *h = db_handle(db);
             const char *file = req->file ? req->file : "";
+            /* Export sandbox: reject traversal, absolute paths, and empty paths. */
+            if (!file[0] || strstr(file, "..") || file[0] == '/' || file[0] == '\\' ||
+                (strlen(file) > 1 && file[1] == ':')) {
+                return cap_error(emit, ctx, id, "invalid_path",
+                                 "export path must be relative, non-empty, and must not contain '..' or drive/absolute prefixes");
+            }
             const char *fmt = req->format ? req->format : "csv";
             int rc;
             if (strcmp(fmt, "md") == 0) rc = export_md_col(h, file, NULL);
@@ -310,7 +399,7 @@ int agent_cap_invoke(agent_t *a, const agent_cap_request_t *req,
             json_escape(file, f, sizeof f);
             snprintf(buf, sizeof buf, "{\"file\":\"%s\",\"format\":\"%s\"}", f, fmt);
             emit_ev(emit, ctx, id, "export_result", buf);
-            emit_ev(emit, ctx, id, "cap_completed", "{}");
+            emit_ev(emit, ctx, id, "cap_completed", "{\"protocol_version\":\"" MSEARCH_CAP_PROTOCOL_VERSION "\"}");
             return 0;
         }
     }

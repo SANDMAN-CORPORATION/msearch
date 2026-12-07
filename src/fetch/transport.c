@@ -74,21 +74,11 @@ static int resolve_and_pin(const char *host, const char *scheme, int port,
     int pinned = 0;
     for (struct addrinfo *p = res; p; p = p->ai_next) {
         char ip[64];
+        if (ssrf_addr_blocked(p->ai_addr)) continue;
         if (p->ai_family == AF_INET) {
-            unsigned int a = ntohl(((struct sockaddr_in *)p->ai_addr)->sin_addr.s_addr);
-            unsigned int b1 = (a>>24)&0xff, b2=(a>>16)&0xff;
-            int blocked = (a==0x7f000001u)||b1==10||(b1==172&&b2>=16&&b2<=31)||
-                          (b1==192&&b2==168)||(b1==169&&b2==254)||b1==0;
-            if (blocked) continue;
             inet_ntop(AF_INET, &((struct sockaddr_in *)p->ai_addr)->sin_addr, ip, sizeof ip);
         } else if (p->ai_family == AF_INET6) {
-            struct in6_addr *a6 = &((struct sockaddr_in6 *)p->ai_addr)->sin6_addr;
-            static const unsigned char lo[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-            static const unsigned char ll[16]={0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-            if (memcmp(&a6->s6_addr,lo,16)==0) continue;
-            if (memcmp(&a6->s6_addr,ll,2)==0) continue;
-            if ((a6->s6_addr[0]&0xfe)==0xfc) continue;
-            inet_ntop(AF_INET6, a6, ip, sizeof ip);
+            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)p->ai_addr)->sin6_addr, ip, sizeof ip);
         } else continue;
         snprintf(resolve, rcap, "%s:%d:%s", host, port, ip);
         pinned = 1; break;
@@ -100,15 +90,11 @@ static int resolve_and_pin(const char *host, const char *scheme, int port,
 
 /* Redirect policy (pure, no network): validates a redirect hop before connecting.
    Returns 0 if allowed, -1 with a message otherwise. */
-int redirect_policy_check(const char *orig_host, const char *scheme, const char *host,
-                          int redirects_left, char *err, size_t errsz) {
-    if (redirects_left <= 0) { snprintf(err, errsz, "too many redirects"); return -1; }
-    if (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0) {
-        snprintf(err, errsz, "unsupported redirect scheme"); return -1;
-    }
-    if (!host[0]) { snprintf(err, errsz, "redirect missing host"); return -1; }
-    if (strcasecmp(host, orig_host) != 0) {
-        snprintf(err, errsz, "cross-host redirect rejected"); return -1;
+int redirect_scheme_allowed(const char *orig_scheme, const char *new_scheme,
+                           int allow_downgrade) {
+    if (strcmp(new_scheme, "http") != 0 && strcmp(new_scheme, "https") != 0) return -1;
+    if (strcmp(orig_scheme, "https") == 0 && strcmp(new_scheme, "http") == 0) {
+        return allow_downgrade ? 0 : -1;
     }
     return 0;
 }
@@ -127,6 +113,7 @@ static int do_fetch(const char *url, fetch_result_t *out,
     char cur_url[2048];
     snprintf(cur_url, sizeof cur_url, "%s", url);
     char orig_host[256] = {0};
+    char orig_scheme[16] = {0};
     int first = 1, redirects_left = 5;
     long status = 0;
     char ctype[128] = {0};
@@ -152,7 +139,19 @@ static int do_fetch(const char *url, fetch_result_t *out,
         snprintf(err, errsz, "unsupported scheme"); return -1;
     }
     if (!host[0]) { snprintf(err, errsz, "missing host"); return -1; }
-    if (first) snprintf(orig_host, sizeof orig_host, "%s", host);
+    /* Reject URL userinfo (user:password@host). */
+    {
+        const char *p = strstr(cur_url, "://");
+        if (p) {
+            p += 3;
+            const char *end = p;
+            while (*end && *end != '/' && *end != '?' && *end != '#') end++;
+            for (const char *q = p; q < end; q++) {
+                if (*q == '@') { snprintf(err, errsz, "url userinfo not allowed"); return -1; }
+            }
+        }
+    }
+    if (first) { snprintf(orig_host, sizeof orig_host, "%s", host); snprintf(orig_scheme, sizeof orig_scheme, "%s", scheme); }
 
     /* SSRF: resolve and pin to first acceptable public address (every hop). */
     int port = portbuf[0] ? atoi(portbuf) : 0;
@@ -224,6 +223,13 @@ static int do_fetch(const char *url, fetch_result_t *out,
                 if (curl_url_get(ru, CURLUPART_HOST, &rhh, 0) == CURLUE_OK && rhh) { snprintf(rhost, sizeof rhost, "%s", rhh); curl_free(rhh); }
             }
             if (ru) curl_url_cleanup(ru);
+            /* Scheme transition policy (HTTPS->HTTP downgrade gate). */
+            int allow_down = 0;
+            const char *envd = getenv("MSEARCH_ALLOW_HTTP_DOWNGRADE");
+            if (envd && envd[0] && strcmp(envd, "0") != 0) allow_down = 1;
+            if (redirect_scheme_allowed(orig_scheme, rscheme, allow_down) != 0) {
+                free(hop.data); snprintf(err, errsz, "https to http downgrade rejected"); return -1;
+            }
             /* Same-host + scheme + count policy (pure). */
             if (redirect_policy_check(orig_host, rscheme, rhost, redirects_left, err, errsz) != 0) {
                 free(hop.data); return -1;

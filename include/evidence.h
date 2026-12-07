@@ -16,6 +16,8 @@ typedef struct {
     char fingerprint[17];
     long long passage_id;
     long long page_id;
+    char host[256];
+    char url[1024];
 } evidence_claim_t;
 
 /* One scored evidence item with provenance. */
@@ -33,6 +35,7 @@ typedef struct {
     int n_support;
     evidence_item_t contradicting[32];
     int n_contradict;
+    int n_unclassified;
     int independent_groups;
     int sufficient;
     int contradictory;

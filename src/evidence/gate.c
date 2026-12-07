@@ -79,7 +79,7 @@ static void independence_key(const char *host, const char *ownership_group,
     }
 }
 
-typedef struct { evidence_item_t it; char key[256]; int stance; } ev_item_t;
+typedef struct { evidence_item_t it; char key[256]; int stance; int score; } ev_item_t;
 
 int evidence_evaluate(sqlite3 *db, const char *query,
                       const evidence_claim_t *extra, int n_extra,
@@ -98,13 +98,14 @@ int evidence_evaluate(sqlite3 *db, const char *query,
 
     char sql[2048];
     snprintf(sql, sizeof sql,
-        "SELECT c.text, pg.final_url, d.host, s.ownership_group, c.passage_id "
+        "SELECT c.text, pg.final_url, d.host, s.ownership_group, c.passage_id, "
+        "(SELECT ps.id FROM %spage_snapshot ps WHERE ps.page_id=pg.id ORDER BY ps.id DESC LIMIT 1) "
         "FROM %sclaim c "
         "JOIN %spage pg ON pg.id=c.page_id "
         "JOIN %slink l ON l.id=pg.link_id "
         "JOIN %ssource s ON s.id=l.source_id "
-        "JOIN %sdomain d ON d.id=s.domain_id LIMIT 500",
-        p, p, p, p, p);
+        "JOIN %sdomain d ON d.id=s.domain_id",
+        p, p, p, p, p, p);
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
         while (ni < 128 && sqlite3_step(st) == SQLITE_ROW) {
@@ -113,16 +114,22 @@ int evidence_evaluate(sqlite3 *db, const char *query,
             const char *host = (const char *)sqlite3_column_text(st, 2);
             const char *og = (const char *)sqlite3_column_text(st, 3);
             long long pid = sqlite3_column_int64(st, 4);
-            if (overlap(text, terms, nt) <= 0) continue;
-            ev_item_t *e = &items[ni++];
+            long long sid = sqlite3_column_int64(st, 5);
+            int sc = overlap(text, terms, nt);
+            if (sc <= 0) continue;
+            /* collect all; sort later by score desc */
+            ev_item_t *e = &items[ni];
             memset(e, 0, sizeof *e);
             snprintf(e->it.text, sizeof e->it.text, "%s", text ? text : "");
             snprintf(e->it.host, sizeof e->it.host, "%s", host ? host : "");
             snprintf(e->it.url, sizeof e->it.url, "%s", url ? url : "");
             e->it.passage_id = pid;
-            e->it.snapshot_id = 0;
+            e->it.snapshot_id = sid;
             independence_key(host, og, e->key, sizeof e->key);
-            e->stance = stance(text, terms, nt);
+            e->stance = sc >= 2 ? (has_negation(text) ? -1 : +1) : 0;
+            e->score = sc;
+            /* store score in passage_id? no; use a parallel array via realloc not needed: stash in n_support temporarily? Use text length hack no. Instead sort by recomputing. */
+            ni++;
         }
         sqlite3_finalize(st);
     }
@@ -133,11 +140,25 @@ int evidence_evaluate(sqlite3 *db, const char *query,
         ev_item_t *e = &items[ni++];
         memset(e, 0, sizeof *e);
         snprintf(e->it.text, sizeof e->it.text, "%s", c->text);
+        snprintf(e->it.host, sizeof e->it.host, "%s", c->host);
+        snprintf(e->it.url, sizeof e->it.url, "%s", c->url);
         e->it.passage_id = c->passage_id;
-        independence_key("", NULL, e->key, sizeof e->key);
-        e->stance = stance(c->text, terms, nt);
+        e->it.snapshot_id = 0;
+        independence_key(c->host, NULL, e->key, sizeof e->key);
+        {
+            int sc2 = overlap(c->text, terms, nt);
+            e->stance = sc2 >= 2 ? (has_negation(c->text) ? -1 : +1) : 0;
+            e->score = sc2;
+        }
     }
 
+    /* Sort candidates by query overlap score descending. */
+    for (int i = 1; i < ni; i++) {
+        ev_item_t tmp = items[i];
+        int j = i - 1;
+        while (j >= 0 && items[j].score < tmp.score) { items[j+1] = items[j]; j--; }
+        items[j+1] = tmp;
+    }
     char seen[128][256];
     int nseen = 0;
     for (int i = 0; i < ni; i++) {
@@ -151,6 +172,8 @@ int evidence_evaluate(sqlite3 *db, const char *query,
             if (indep) out->independent_groups++;
         } else if (e->stance < 0) {
             if (out->n_contradict < 32) out->contradicting[out->n_contradict++] = e->it;
+        } else {
+            out->n_unclassified++;
         }
     }
 

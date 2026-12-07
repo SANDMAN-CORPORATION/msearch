@@ -67,6 +67,9 @@ int  db_corpus_open_rw(const char *path, ms_db_t **out);
 int  db_corpus_open_rw_ex(const char *path, ms_db_t **out, int create_if_missing);
 /* Returns 0 on success, 1 on duplicate canonical URL (no-op), -1 on error. */
 int  db_acquire_page(ms_db_t *db, const corpus_page_t *page, int64_t *out_page_id);
+/* Historical snapshot accessors. */
+int  page_snapshot_count(sqlite3 *db, long long page_id);
+int  page_snapshot_hash_at(sqlite3 *db, long long page_id, int index, char *out, size_t cap);
 int  db_corpus_integrity_check(ms_db_t *db);
 
 /* ---- schema migration (v4 -> v5): frontier, host state, runs, robots, edges ---- */

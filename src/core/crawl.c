@@ -95,6 +95,7 @@ typedef struct {
     char scheme0[8];
     int added, skipped, total, in_flight, active_hosts;
     long long start_ms;
+    long long deadline_ms;
     long long last_progress_ms;
     long long run_id;
     int max_pages_hit;
@@ -107,6 +108,12 @@ typedef struct {
     crawl_progress_fn2 progress;
     void *pctx;
 } crawl_shared_t;
+
+static long long remaining_ms(crawl_shared_t *s) {
+    if (!s || s->deadline_ms <= 0) return -1; /* -1 = no deadline */
+    long long r = s->deadline_ms - now_ms();
+    return r < 0 ? 0 : r;
+}
 
 static void emit_progress(crawl_shared_t *s, const char *cur) {
     if (!s->progress) return;
@@ -152,7 +159,7 @@ static int robots_check(crawl_shared_t *s, const char *host, const char *scheme,
         char rb[2048];
         snprintf(rb, sizeof rb, "%s://%s/robots.txt", scheme, host);
         fetch_result_t rr; char e[128] = {0};
-        int f = fetch_url(rb, &rr, 5000, 262144, s->cancel, e, sizeof e);
+        int f = fetch_url(rb, &rr, (remaining_ms(s) >= 0 && remaining_ms(s) < 5000) ? (long)remaining_ms(s) : 5000, 262144, s->cancel, e, sizeof e);
         if (f == 0) {
             const char *b = rr.body ? (const char *)rr.body : "";
             if (rr.status_code == 404 || rr.status_code == 0 || b[0] == '\0') {
@@ -315,6 +322,13 @@ static void process_url(crawl_shared_t *s, const char *url, int depth,
     char etag[256] = {0}, lm[64] = {0};
     read_page_validators(db_handle(s->db), url, etag, sizeof etag, lm, sizeof lm);
     for (;;) {
+        /* Time budget: if exhausted, stop. */
+        long long rem = remaining_ms(s);
+        if (rem >= 0 && rem <= 0) {
+            if (s->cfg.max_bytes > 0) { ms_mutex_lock(&s->dbmu); s->total_bytes -= (long long)maxb; ms_mutex_unlock(&s->dbmu); }
+            mark(s, url, 4, "time budget exhausted");
+            return;
+        }
         /* Renew the lease; if it was lost/reclaimed, do not fetch or mark. */
         if (!frontier_touch(s->db, url, owner)) {
             if (s->cfg.max_bytes > 0) { ms_mutex_lock(&s->dbmu); s->total_bytes -= (long long)maxb; ms_mutex_unlock(&s->dbmu); }
@@ -324,7 +338,13 @@ static void process_url(crawl_shared_t *s, const char *url, int depth,
             if (s->cfg.max_bytes > 0) { ms_mutex_lock(&s->dbmu); s->total_bytes -= (long long)maxb; ms_mutex_unlock(&s->dbmu); }
             return;
         } /* cancelled while waiting for slot */
-        f = fetch_url_cond(url, etag, lm, &fr, 15000, maxb, s->cancel, e, sizeof e);
+        long fetch_to = 15000;
+        long long r2 = remaining_ms(s);
+        if (r2 >= 0) {
+            if (r2 <= 0) { fetch_to = 1; }
+            else if (r2 < fetch_to) fetch_to = (long)r2;
+        }
+        f = fetch_url_cond(url, etag, lm, &fr, fetch_to, maxb, s->cancel, e, sizeof e);
         host_release(s, up.host);
         if (f == 0) break;
         attempt++;
@@ -347,7 +367,10 @@ static void process_url(crawl_shared_t *s, const char *url, int depth,
             frontier_set_next_crawl(s->db, url, next);
             return;
         }
-        ms_sleep(1000 * attempt); /* linear backoff 1s, 2s */
+        long long r3 = remaining_ms(s);
+        long sleep_ms = 1000 * attempt;
+        if (r3 >= 0 && r3 < sleep_ms) sleep_ms = (long)r3;
+        if (sleep_ms > 0) ms_sleep(sleep_ms);
     }
 
     /* 304 Not Modified: fresh; grow the recrawl interval. */
@@ -577,6 +600,8 @@ static int crawl_setup(const char *seed, const crawl_cfg_t *cfg, crawl_shared_t 
     s->db = db; s->cfg = c; s->cancel = cancel;
     s->progress = on_progress; s->pctx = ctx;
     s->start_ms = now_ms();
+    if (c.max_seconds > 0) s->deadline_ms = s->start_ms + (long long)c.max_seconds * 1000LL;
+    else s->deadline_ms = 0;
     make_owner(s->owner, sizeof s->owner);
     ms_mutex_init(&s->dbmu, NULL);
 

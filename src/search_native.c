@@ -80,9 +80,9 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
     if (build_match(req->text, match, sizeof match) != 0 || !match[0])
         return 0;   /* §1: empty MATCH -> zero candidates, no SQL */
 
-    int filter_active = (req->include_hosts_count > 0 ||
-                         req->exclude_hosts_count > 0);
-    int fetch_limit = filter_active ? 1000 : 100;
+    int fetch_limit = 100;
+    if (req->max_results && (int)req->max_results > fetch_limit) fetch_limit = (int)req->max_results;
+    if (fetch_limit > 500) fetch_limit = 500;
 
     const char *pre = sp(h);
     /* Active collection (meta.active_collection); default "default". */
@@ -97,11 +97,37 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
             sqlite3_finalize(cst);
         }
     }
-    char sql[2048];
-    /* FTS5 quirk: the table may be schema-qualified in FROM, but MATCH and
-       bm25() must use the bare (unqualified) FTS table name.
-       Collection + boilerplate scoping happen INSIDE the candidate CTE so the
-       LIMIT applies after restriction (not before). */
+
+    /* Build host-filter SQL fragments (pushed into the candidate CTE). */
+    char inc_frag[512] = {0}, exc_frag[512] = {0};
+    if (req->include_hosts_count > 0) {
+        size_t off = 0;
+        off += (size_t)snprintf(inc_frag + off, sizeof inc_frag - off,
+            " AND EXISTS (SELECT 1 FROM %spage pg2 JOIN %slink l2 ON l2.id=pg2.link_id "
+            "JOIN %ssource s2 ON s2.id=l2.source_id JOIN %sdomain d2 ON d2.id=s2.domain_id "
+            "WHERE pg2.id=p.page_id AND d2.host IN (", pre, pre, pre, pre);
+        for (int i = 0; i < req->include_hosts_count && off + 4 < sizeof inc_frag; i++) {
+            if (i > 0) { memcpy(inc_frag + off, ",", 1); off++; }
+            memcpy(inc_frag + off, "?", 1); off++;
+            inc_frag[off] = 0;
+        }
+        snprintf(inc_frag + off, sizeof inc_frag - off, "))");
+    }
+    if (req->exclude_hosts_count > 0) {
+        size_t off = 0;
+        off += (size_t)snprintf(exc_frag + off, sizeof exc_frag - off,
+            " AND NOT EXISTS (SELECT 1 FROM %spage pg2 JOIN %slink l2 ON l2.id=pg2.link_id "
+            "JOIN %ssource s2 ON s2.id=l2.source_id JOIN %sdomain d2 ON d2.id=s2.domain_id "
+            "WHERE pg2.id=p.page_id AND d2.host IN (", pre, pre, pre, pre);
+        for (int i = 0; i < req->exclude_hosts_count && off + 4 < sizeof exc_frag; i++) {
+            if (i > 0) { memcpy(exc_frag + off, ",", 1); off++; }
+            memcpy(exc_frag + off, "?", 1); off++;
+            exc_frag[off] = 0;
+        }
+        snprintf(exc_frag + off, sizeof exc_frag - off, "))");
+    }
+
+    char sql[4096];
     snprintf(sql, sizeof sql,
         "WITH cand AS ("
         "  SELECT passage_fts.rowid AS rid "
@@ -112,6 +138,7 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
         "    AND EXISTS (SELECT 1 FROM %spage_collection pc "
         "      JOIN %scollection c2 ON c2.id = pc.collection_id "
         "      WHERE pc.page_id = p.page_id AND c2.name = ?) "
+        "    %s %s "
         "  ORDER BY bm25(passage_fts) ASC, passage_fts.rowid ASC "
         "  LIMIT ?"
         ") "
@@ -122,16 +149,21 @@ static int native_execute(search_provider_t *p, const search_request_t *req,
         "JOIN %slink l ON l.id = pg.link_id "
         "JOIN %ssource s ON s.id = l.source_id "
         "JOIN %sdomain d ON d.id = s.domain_id ",
-        pre, pre, pre, pre, pre, pre, pre, pre, pre);
+        pre, pre, pre, pre, inc_frag, exc_frag, pre, pre, pre, pre, pre);
 
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) != SQLITE_OK) {
         set_err(p, "internal_error", "prepare failed", 0);
         return -1;
     }
-    sqlite3_bind_text(st, 1, match, -1, SQLITE_STATIC);
-    sqlite3_bind_text(st, 2, coll, -1, SQLITE_STATIC);
-    sqlite3_bind_int(st, 3, fetch_limit);
+    int bi = 1;
+    sqlite3_bind_text(st, bi++, match, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, bi++, coll, -1, SQLITE_STATIC);
+    for (int i = 0; i < req->include_hosts_count; i++)
+        sqlite3_bind_text(st, bi++, req->include_hosts[i], -1, SQLITE_STATIC);
+    for (int i = 0; i < req->exclude_hosts_count; i++)
+        sqlite3_bind_text(st, bi++, req->exclude_hosts[i], -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, bi++, fetch_limit);
 
     int rank = 0;
     int rc = 0;

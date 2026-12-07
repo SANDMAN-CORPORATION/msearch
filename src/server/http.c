@@ -27,13 +27,15 @@ typedef struct { int fd; } resp_ctx_t;
 #define MAX_HEADER 16384
 #define MAX_BODY   65536
 
+static int write_all(int fd, const void *buf, size_t n);
+
 static int http_emit(void *ctx, const agent_event_t *ev) {
     resp_ctx_t *r = ctx;
     char line[8192];
     snprintf(line, sizeof line,
         "{\"protocol\":\"msearch/0.1\",\"type\":\"event\",\"event\":\"%s\",\"data\":%s}\n",
         ev->type, ev->payload_json ? ev->payload_json : "{}");
-    write(r->fd, line, strlen(line));
+    if (write_all(r->fd, line, strlen(line)) != 0) return -1;
     return 0;
 }
 
@@ -158,14 +160,15 @@ static void json_escape(const char *src, char *out, size_t cap) {
     out[o] = 0;
 }
 
-static void write_all(int fd, const void *buf, size_t n) {
+static int write_all(int fd, const void *buf, size_t n) {
     const char *p = buf;
     size_t left = n;
     while (left > 0) {
         ssize_t w = write(fd, p, left);
-        if (w <= 0) break;
+        if (w <= 0) return -1;
         p += w; left -= (size_t)w;
     }
+    return 0;
 }
 
 static void send_json(int fd, int code, const char *status, const char *body) {
@@ -173,8 +176,8 @@ static void send_json(int fd, int code, const char *status, const char *body) {
     int hl = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
         code, status, strlen(body));
-    write_all(fd, hdr, (size_t)hl);
-    write_all(fd, body, strlen(body));
+    if (write_all(fd, hdr, (size_t)hl) != 0) return;
+    if (write_all(fd, body, strlen(body)) != 0) return;
 }
 
 /* ---------- handlers ---------- */
@@ -520,7 +523,7 @@ static void handle(int fd, ms_db_t *db, search_provider_t *provider,
     char header[256];
     int hl = snprintf(header, sizeof header,
         "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n");
-    write(fd, header, (size_t)hl);
+    write_all(fd, header, (size_t)hl);
 
     if (text[0]) {
         agent_t *a = agent_create(db, provider);
@@ -570,6 +573,7 @@ int http_serve(const char *mem_path, int port, volatile int *cancel) {
         /* Bounded wait so a slow client cannot block the server indefinitely. */
         struct timeval tv; tv.tv_sec = 5; tv.tv_usec = 0;
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof tv);
         handle(c, db, provider, mem_path);
         close(c);
     }
