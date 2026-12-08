@@ -74,6 +74,8 @@ tests/test_ds:           tests/test_ds.c           $(TESTOBJ)
 tests/test_ingest:       tests/test_ingest.c       $(TESTOBJ)
 tests/test_dedup:        tests/test_dedup.c        $(TESTOBJ)
 tests/test_evidence:     tests/test_evidence.c     $(TESTOBJ)
+tests/test_evidence_lab: tests/test_evidence_lab.c tests/fixtures/evidence/labelled_cases.c $(TESTOBJ)
+tests/test_platform:     tests/test_platform.c     $(TESTOBJ)
 tests/test_agent_cap:    tests/test_agent_cap.c    $(TESTOBJ)
 tests/test_redirect:     tests/test_redirect.c     $(TESTOBJ)
 tests/test_http:         tests/test_http.c         $(TESTOBJ)
@@ -96,7 +98,7 @@ test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
       tests/test_registry tests/test_relevance tests/test_intensity \
       tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
       tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup \
-      tests/test_evidence tests/test_agent_cap tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll
+      tests/test_evidence tests/test_evidence_lab tests/test_agent_cap tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll tests/test_platform
 	@for t in tests/test_m0 tests/test_provider tests/test_url tests/test_db \
 	          tests/test_agent tests/test_native_filter tests/test_extract \
 	          tests/test_m34 tests/test_chart tests/test_migrate \
@@ -104,7 +106,7 @@ test: tests/test_m0 tests/test_provider tests/test_url tests/test_db \
 	          tests/test_relevance tests/test_intensity \
 	          tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
 	          tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup \
-	          tests/test_evidence tests/test_agent_cap tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll; do \
+	          tests/test_evidence tests/test_evidence_lab tests/test_agent_cap tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll tests/test_platform; do \
 	  echo "== $$t"; ./$$t || exit 1; done
 
 test-live: msearch
@@ -122,7 +124,8 @@ clean:
 	      tests/test_relevance tests/test_intensity \
 	      tests/test_render_source tests/test_collections tests/test_tips tests/test_profile \
 	      tests/test_native_attach tests/test_seeds tests/test_ds tests/test_ingest tests/test_dedup \
-	      tests/test_evidence tests/test_agent_cap \
+	      tests/test_evidence tests/test_evidence_lab tests/test_platform \
+	      tests/test_agent_cap \
 	      tests/test_redirect tests/test_http tests/test_robots tests/test_domain tests/test_native_coll \
 	      g0_capability.db tests/g0_capability.db \
 	      g0_scale_*.db g0_scale_*.db-journal
