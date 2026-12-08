@@ -76,7 +76,7 @@ static void print_section(const char *title, const char *output, long long elaps
     }
 }
 
-static int run_step(const char *name, char *const argv[], char *out, size_t outsz,
+static int run_step(char *const argv[], char *out, size_t outsz,
                     long long *elapsed_out) {
     long long t0 = now_ms();
     int rc = msearch_run(argv, out, outsz);
@@ -105,7 +105,7 @@ int msearch_update(const char *src, char *out, size_t outsz) {
     long long e0 = 0;
     char status_out[2048] = {0};
     char *stargv[] = { "git", "-C", (char *)src, "status", "--short", NULL };
-    int rc = run_step("git status", stargv, status_out, sizeof status_out, &e0);
+    int rc = run_step(stargv, status_out, sizeof status_out, &e0);
     if (rc != 0 && rc != 1) {
         /* rc==1 can mean "nothing to commit" or not a repo; treat non-fatal. */
         print_section("git status", status_out, e0);
@@ -121,7 +121,7 @@ int msearch_update(const char *src, char *out, size_t outsz) {
     long long e1 = 0;
     char pull_out[2048] = {0};
     char *pull[] = { "git", "-C", (char *)src, "pull", "--ff-only", "origin", "main", NULL };
-    rc = run_step("git pull", pull, pull_out, sizeof pull_out, &e1);
+    rc = run_step(pull, pull_out, sizeof pull_out, &e1);
     print_section("git pull", pull_out, e1);
     if (rc != 0) {
         const char *msg = "git pull failed (offline, no git, or local changes block fast-forward).";
@@ -136,7 +136,7 @@ int msearch_update(const char *src, char *out, size_t outsz) {
     long long e2 = 0;
     char build_out[8192] = {0};
     char *mk[] = { "make", "-C", (char *)src, NULL };
-    rc = run_step("make", mk, build_out, sizeof build_out, &e2);
+    rc = run_step(mk, build_out, sizeof build_out, &e2);
     print_section("make", build_out, e2);
     if (rc != 0) {
         const char *msg = "build failed.";
@@ -151,13 +151,11 @@ int msearch_update(const char *src, char *out, size_t outsz) {
     long long e3 = 0;
     char binpath[4096];
     snprintf(binpath, sizeof binpath, "%s/msearch", src);
-    /* stat via a cheap shell test to keep one dependency; fall back to [ -x ]. */
-    char *chk[] = { "sh", "-c", "test -x ", NULL };
     /* build the test command inline */
     char testcmd[4200];
     snprintf(testcmd, sizeof testcmd, "test -x '%s/msearch'", src);
     char *shcmd[] = { "sh", "-c", testcmd, NULL };
-    rc = run_step("test -x binary", shcmd, NULL, 0, &e3);
+    rc = run_step(shcmd, NULL, 0, &e3);
     if (rc != 0) {
         const char *msg = "build did not produce a runnable msearch binary.";
         printf("[msearch:update] %s\n", msg);

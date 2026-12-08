@@ -99,6 +99,24 @@ int redirect_scheme_allowed(const char *orig_scheme, const char *new_scheme,
     return 0;
 }
 
+/* Redirect hop policy (pure, no network). Enforces the redirect count budget
+   and validates the scheme. Scheme downgrade is also checked by
+   redirect_scheme_allowed(); the redirect target's address safety is enforced
+   by ssrf_host_allowed() right after this call, so cross-host redirects to
+   public addresses are allowed here. */
+int redirect_policy_check(const char *orig_host, const char *scheme,
+                          const char *host, int redirects_left,
+                          char *err, size_t errsz) {
+    (void)orig_host; (void)host;
+    if (!scheme || (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0)) {
+        snprintf(err, errsz, "unsupported redirect scheme"); return -1;
+    }
+    if (redirects_left <= 0) {
+        snprintf(err, errsz, "too many redirects"); return -1;
+    }
+    return 0;
+}
+
 static int do_fetch(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
               volatile int *cancel, char *err, size_t errsz,
