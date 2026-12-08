@@ -122,14 +122,18 @@ fi
 have make   || die "make still missing after dependency install."
 have cc     || die "C compiler (cc) still missing after dependency install."
 ok "make: $(command -v make)"
-ok "cc:    $(command -v cc) ($($CC --version 2>/dev/null | head -n 1 || cc --version 2>/dev/null | head -n 1 || echo unknown))"
+  CC_BIN="$(command -v cc 2>/dev/null || command -v gcc 2>/dev/null || echo cc)"
+  CC_VER="$($CC_BIN --version 2>/dev/null | head -n 1 || echo unknown)"
+  ok "cc:    $CC_BIN ($CC_VER)"
 
 # ---------- Step 3: build ----------
 step "3/4" "Building msearch"
 echo "  make (output streamed below)"
-if ! make >/tmp/msearch_build.log 2>&1; then
-  die "build failed. See /tmp/msearch_build.log (tail shown):$(printf '\n')$(tail -n 30 /tmp/msearch_build.log)"
-fi
+  BUILD_LOG="$(mktemp 2>/dev/null || echo "$HOME/msearch_build.log")"
+  if ! make >"$BUILD_LOG" 2>&1; then
+    die "build failed. See $BUILD_LOG (tail shown):$(printf '\n')$(tail -n 30 "$BUILD_LOG")"
+  fi
+  rm -f "$BUILD_LOG"
 [ -x "$SRC/msearch" ] || die "build did not produce $SRC/msearch"
 ok "binary built: $SRC/msearch"
 note "size: $(wc -c < "$SRC/msearch" 2>/dev/null || echo ?) bytes"
