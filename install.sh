@@ -172,7 +172,7 @@ echo "  ${BOLD}Try:${RESET}          ${CYAN}msearch \"who runs sandman corporati
 echo "  ${BOLD}Help:${RESET}         ${CYAN}msearch help${RESET}"
 echo "  ${BOLD}Update:${RESET}       ${CYAN}msearch update${RESET}   (pull + rebuild in place)"
 echo ""
-echo "  ${C}Docs:${RESET} $SRC/docs/USER_GUIDE.md"
+echo "  ${CYAN}Docs:${RESET} $SRC/docs/USER_GUIDE.md"
 echo ""
 if command -v msearch >/dev/null 2>&1 || [ -x "$BIN_DIR/msearch" ]; then
   note "To add $BIN_DIR to PATH persistently, run:"
