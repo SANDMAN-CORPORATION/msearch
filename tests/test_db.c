@@ -30,12 +30,12 @@ int main(void) {
     char path[1024];
     snprintf(path, sizeof path, "%s/memory.db", dir);
 
-    /* 1. Init creates schema version 2. */
+    /* 1. Init creates schema version 11. */
     CK(db_memory_init(path) == 0, "memory_init");
     CK(query_int(path, "SELECT COUNT(*) FROM meta WHERE key='schema_version'") == 1,
        "meta row exists");
-    CK(query_int(path, "SELECT CAST(value AS INTEGER) FROM meta WHERE key='schema_version'") == 3,
-       "schema_version is 3");
+    CK(query_int(path, "SELECT CAST(value AS INTEGER) FROM meta WHERE key='schema_version'") == 11,
+       "schema_version is 11");
     CK(query_int(path, "SELECT COUNT(*) FROM sqlite_master WHERE name='passage_fts'") == 1,
        "passage_fts table exists");
 

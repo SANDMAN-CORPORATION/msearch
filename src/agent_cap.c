@@ -110,7 +110,7 @@ static int run_agent_mode(agent_t *a, const agent_cap_request_t *req, ms_mode_t 
     ar.request_id = req->request_id;
     ar.mode = mode;
     ar.input_text = req->input;
-    ar.max_queries = req->max_queries;
+    ar.max_queries = req->max_queries ? req->max_queries : 4; /* 0 = unset */
     ar.max_results_per_query = req->max_results;
     ar.max_seconds = req->max_seconds;
     ar.max_bytes = req->max_bytes;

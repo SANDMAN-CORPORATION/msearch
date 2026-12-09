@@ -188,7 +188,7 @@ static int run_add(const char *mem_path, const char *url) {
     /* Auto-pipeline: enqueue same-host links so a worker keeps crawling. */
     if (ret == 0 && fr.body) {
         char links[32][1024];
-        int nl = extract_links(fr.final_url, links, 32);
+        int nl = extract_links((const char *)fr.body, links, 32);
         int enq = 0;
         for (int i = 0; i < nl; i++) {
             char full[1024];

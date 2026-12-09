@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "agent.h"
+#include "collections.h"
 #include "db.h"
 #include "search_provider.h"
 #include <sqlite3.h>
@@ -43,7 +44,18 @@ int main(void) {
     page.content_hash = "deadbeef";
     page.passages = passages;
     page.passage_count = 1;
-    CHECK(db_acquire_page(db, &page, NULL) == 0);
+    int64_t pid = 0;
+    CHECK(db_acquire_page(db, &page, &pid) == 0);
+    collection_label(db_handle(db), pid, "default");
+    db_close(db);
+
+    /* Native search only runs against a session DB with the corpus ATTACHed
+       as "mem" (see test_native_attach); a bare corpus handle yields zero
+       candidates by design. */
+    int mem_ok = 0;
+    if (db_session_open(&db, path, &mem_ok) != 0 || !mem_ok) {
+        fprintf(stderr, "session open failed\n"); return 1;
+    }
 
     search_provider_t *prov = search_provider_native(db);
     agent_t *a = agent_create(db, prov);

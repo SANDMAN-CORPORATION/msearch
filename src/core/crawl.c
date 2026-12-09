@@ -443,6 +443,8 @@ static void process_url(crawl_shared_t *s, const char *url, int depth,
             }
         } else s->skipped++;
     }
+    ms_mutex_unlock(&s->dbmu);
+
     /* Reconcile byte budget reservation with actual bytes fetched. */
     if (s->cfg.max_bytes > 0) {
         ms_mutex_lock(&s->dbmu);
@@ -458,7 +460,7 @@ static void process_url(crawl_shared_t *s, const char *url, int depth,
     int surface = host_in_surface_mode(db_handle(s->db), up.host);
     if (depth < s->cfg.max_depth && !(surface && depth >= 1)) {
         char links[32][1024];
-        int nl = extract_links(page.final_url, links, 32);
+        int nl = extract_links(fr.body ? (const char *)fr.body : "", links, 32);
         for (int i = 0; i < nl; i++) {
             char full[1024];
             /* Resolve relative references against the page's final URL. */

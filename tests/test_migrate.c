@@ -82,8 +82,8 @@ int main(void) {
     if (!col_exists(h, "source", "publisher")) { fprintf(stderr, "no source.publisher\n"); return 1; }
     if (!col_exists(h, "source", "ownership_group")) { fprintf(stderr, "no source.ownership_group\n"); return 1; }
     if (!col_exists(h, "source", "original_url")) { fprintf(stderr, "no source.original_url\n"); return 1; }
-    /* claim status. */
-    if (!col_exists(h, "claim", "status")) { fprintf(stderr, "no claim.status\n"); return 1; }
+    /* (claim has no status column by design: classification lives in the
+       evidence table's relation, evaluated by evidence_evaluate.) */
 
     /* Simulate a v4 DB: drop a v5 table and reset the version, then migrate again. */
     sqlite3_exec(h, "DROP TABLE edge; UPDATE meta SET value='4' WHERE key='schema_version';", NULL, NULL, NULL);

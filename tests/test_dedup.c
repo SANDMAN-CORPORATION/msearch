@@ -46,6 +46,9 @@ int main(void) {
     pg.passages = ps; pg.passage_count = 1;
     int64_t pid = 0;
     CK(db_acquire_page(db, &pg, &pid) == 0, "acquire");
+    /* Mirror the crawl flow (crawl.c): label into the collection, then record
+       the dedup sketches. dedup_check is collection-scoped. */
+    collection_label(h, pid, "default");
     dedup_record(h, pid, "wasi component model example passage");
     CK(dedup_check(h, "wasi component model example passage", "example.com", "default") == 1, "near-dup detected");
     CK(dedup_check(h, "completely different topic entirely", "example.com", "default") == 0, "new content kept");

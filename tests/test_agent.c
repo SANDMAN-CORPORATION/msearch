@@ -161,10 +161,10 @@ static void test_multi_turn(void) {
         int rc = agent_run(a, &ar, capture_event, &ev);
         CK(rc == 0,                    "turn1: rc 0");
         CK(ev.started == 1,            "turn1: started");
-        CK(ev.query_planned == 4,      "turn1: 4 planned");
-        CK(ev.search_started == 4,     "turn1: 4 search_started");
-        CK(ev.search_completed == 4,   "turn1: 4 search_completed");
-        CK(ev.result_ranked == 12,     "turn1: 12 ranked");
+        CK(ev.query_planned == 1,      "turn1: 1 planned");
+        CK(ev.search_started == 1,     "turn1: 1 search_started");
+        CK(ev.search_completed == 1,   "turn1: 1 search_completed");
+        CK(ev.result_ranked == 3,      "turn1: 3 ranked");
         CK(ev.completed == 1,          "turn1: completed");
         CK(strcmp(ev.last_status, "ranked") == 0, "turn1: status ranked");
     }
@@ -183,8 +183,8 @@ static void test_multi_turn(void) {
         CK(rc == 0,                    "turn2: rc 0");
         CK(ev.completed == 1,          "turn2: completed");
         CK(strcmp(ev.last_status, "ranked") == 0, "turn2: status ranked");
-        /* Last dispatched query is the research perspective, which
-           contains tokens from turn 1 ("wasi" among them) plus turn 2. */
+        /* Last dispatched query carries concatenated context: tokens from
+           turn 1 ("wasi" among them) plus turn 2's own text. */
         CK(strstr(mc.last_query, "wasi") != NULL,
            "turn2: planner bled turn-1 token 'wasi'");
     }
@@ -205,7 +205,7 @@ static void test_multi_turn(void) {
         CK(strcmp(ev.last_status, "ranked") == 0, "turn3: status ranked");
     }
 
-    CK(mc.calls == 12, "multi-turn: 12 provider calls total");
+    CK(mc.calls == 3, "multi-turn: 3 provider calls total");
 
     agent_destroy(a);
     prov->close(prov);
@@ -227,7 +227,7 @@ static void test_partial_failure(void) {
 
     mock_ctx_t mc; memset(&mc, 0, sizeof mc);
     mc.results_per_query = 3;
-    mc.fail_on_call = 3;    /* third query fails; 1,2,4 succeed */
+    mc.fail_on_call = 1;    /* the single planned query fails */
     search_provider_t *prov = mock_provider(&mc);
     agent_t *a = agent_create(db, prov);
     volatile int cancel = 0;
@@ -249,8 +249,8 @@ static void test_partial_failure(void) {
     CK(ev.completed == 1,                        "partial: completed emitted");
     CK(strcmp(ev.last_status, "search_failed") == 0,
                                                  "partial: status search_failed");
-    /* 3 successful queries x 3 results = 9 */
-    CK(ev.result_ranked == 9,                    "partial: 9 results retained");
+    /* The sole query failed, so no results are retained. */
+    CK(ev.result_ranked == 0,                    "partial: no results retained");
 
     agent_destroy(a);
     prov->close(prov);

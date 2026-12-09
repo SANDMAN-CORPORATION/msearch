@@ -30,9 +30,9 @@ static int fake_fetch(const char *url, fetch_result_t *out, long timeout_ms,
             "<a href='/a'>A</a><a href='/b'>B</a>"
             "<a href='https://other.test/x'>ext</a></body></html>"); return 0; }
     if (strcmp(url, "https://site.test/a") == 0)
-        { make_result(out, url, "text/html", "<html><head><title>A</title></head><body>alpha content here</body></html>"); return 0; }
+        { make_result(out, url, "text/html", "<html><head><title>A</title></head><body>alpha bravo charlie delta echo foxtrot golf hotel</body></html>"); return 0; }
     if (strcmp(url, "https://site.test/b") == 0)
-        { make_result(out, url, "text/html", "<html><head><title>B</title></head><body>beta content here</body></html>"); return 0; }
+        { make_result(out, url, "text/html", "<html><head><title>B</title></head><body>zebra yellow xray whisky victor uniform tango sierra</body></html>"); return 0; }
     snprintf(err, errsz, "unexpected url %s", url);
     return -1;
 }

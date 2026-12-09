@@ -27,6 +27,10 @@ int main(void) {
     snprintf(home, sizeof home, "HOME=mgtest");
     putenv(home);
 
+    /* Drop leftovers from a previous run so the "no file yet" checks below
+       hold on re-runs (this test historically was not idempotent). */
+    remove("mgtest/.msearch/config");
+
     ms_config_t c;
     CHECK(config_load(&c) == 0);          /* no file yet */
     char buf[128];

@@ -45,10 +45,14 @@ int msearch_run(char *const argv[], char *out, size_t outsz) {
     size_t n = 0;
     char buf[512];
     ssize_t r;
-    while ((r = read(fds[0], buf, sizeof buf)) > 0 && n + (size_t)r < outsz) {
-        memcpy(out + n, buf, (size_t)r); n += (size_t)r;
+    /* Drain the pipe fully (a child writing more than the pipe buffer would
+       otherwise block); store only what fits, and tolerate out==NULL. */
+    while ((r = read(fds[0], buf, sizeof buf)) > 0) {
+        if (out && outsz > 0 && n + (size_t)r < outsz) {
+            memcpy(out + n, buf, (size_t)r); n += (size_t)r;
+        }
     }
-    out[n] = 0;
+    if (out && outsz > 0) out[n] = 0;
     close(fds[0]);
     int st = 0;
     waitpid(pid, &st, 0);

@@ -10,7 +10,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            shell: bash
+          - os: windows-latest
+            shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
       - name: install dependencies (Linux)
@@ -29,8 +33,10 @@ jobs:
             mingw-w64-ucrt-x86_64-curl
             mingw-w64-ucrt-x86_64-pkgconf
       - name: build
+        shell: ${{ matrix.shell }}
         run: make
       - name: test
+        shell: ${{ matrix.shell }}
         run: make test
 
   sanitizer:

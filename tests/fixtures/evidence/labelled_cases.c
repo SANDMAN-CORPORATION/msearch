@@ -44,10 +44,13 @@ const lab_case_t lab_cases[LAB_N_CASES] = {
         },
     },
     {
+        /* Zero query overlap: the gate excludes non-overlapping claims from
+           evaluation entirely (gate.c skips sc<=0), so nothing is counted —
+           not even as unclassified. Sufficient must stay 0. */
         "no_overlap",
         "quantum computing",
         0,
-        0, 0, 3, 0, 0,
+        0, 0, 0, 0, 0,
         3,
         {
             { "https://a.lab/x4", "a.lab", NULL, "the sky is blue today" },
@@ -115,11 +118,12 @@ const lab_case_t lab_cases[LAB_N_CASES] = {
     },
     {
         /* Whole-word boundary: "pineapple" must not match query term "apple".
-           Addresses the F-13 substring false-positive concern. */
+           Zero whole-word overlap -> excluded from evaluation (unclassified
+           counts only partial-overlap claims), so all counts stay 0. */
         "whole_word_boundary",
         "apple",
         0,
-        0, 0, 3, 0, 0,
+        0, 0, 0, 0, 0,
         3,
         {
             { "https://a.lab/x9", "a.lab", NULL, "pineapple is sweet today" },

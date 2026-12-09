@@ -94,6 +94,13 @@ static int coll_exists(sqlite3 *h, long long page_id, const char *coll) {
 
 int dedup_check(sqlite3 *h, const char *text, const char *host, const char *coll) {
     if (!h || !text) return 0;
+    /* Token-less text (e.g. extraction yielded no passages) has simhash 0,
+       which sits at hamming distance 0 from every other such page — they
+       would all be dropped as "duplicates". Never dedup on empty text. */
+    int any = 0;
+    for (const char *p = text; *p; p++)
+        if (isalnum((unsigned char)*p)) { any = 1; break; }
+    if (!any) return 0;
     /* SimHash near-dup against same-host pages. */
     uint64_t sh = simhash(text);
     sqlite3_stmt *st = NULL;

@@ -19,10 +19,14 @@ static void test_query_determinism(void) {
         CK(strcmp(a.items[i].text,        b.items[i].text)        == 0, "text equal");
         CK(strcmp(a.items[i].perspective, b.items[i].perspective) == 0, "persp equal");
     }
-    CK(a.count == 4, "four perspectives");
-    if (a.count == 4) {
-        CK(strcmp(a.items[0].perspective, "base")     == 0, "base perspective");
-        CK(strcmp(a.items[3].perspective, "research") == 0, "research perspective");
+    /* Single-query contract (query.c): the old 4 synthetic perspectives were
+       removed; the plan is one "query" item carrying the original
+       (lowercased, whitespace-collapsed) text. */
+    CK(a.count == 1, "single query");
+    if (a.count == 1) {
+        CK(strcmp(a.items[0].perspective, "query") == 0, "query perspective");
+        CK(strcmp(a.items[0].text, "what is the wasi component model?") == 0,
+           "text is lowercased original");
     }
     query_plan_free(&a); query_plan_free(&b);
 }
@@ -36,24 +40,26 @@ static void test_query_empty(void) {
 }
 
 static void test_query_dedup(void) {
-    /* Repeated words should collapse; first occurrence wins. */
+    /* Single-query contract: repeats are kept in the emitted text (the
+       deduped token join is only a fallback). First-occurrence token order
+       is still exercised via the determinism test. */
     const char *in = "wasi component model wasi model component";
     query_plan_t p = {0};
     CK(query_plan_build(in, strlen(in), 4, &p) == 0, "dedup plan ok");
     if (p.count > 0) {
-        CK(strcmp(p.items[0].text, "wasi component model") == 0,
-           "dedup preserves first-occurrence order");
+        CK(strcmp(p.items[0].text, "wasi component model wasi model component") == 0,
+           "plan text preserves original input");
     }
     query_plan_free(&p);
 
     /* Context concatenation case: prior turn "What is WASI?" +
-       current "who is developing wasi?" -> wasi developing. */
+       current "who is developing wasi?" -> emitted as one combined query. */
     const char *ctx = "What is WASI? who is developing wasi?";
     query_plan_t q = {0};
     CK(query_plan_build(ctx, strlen(ctx), 4, &q) == 0, "ctx plan ok");
     if (q.count > 0) {
-        CK(strcmp(q.items[0].text, "wasi developing") == 0,
-           "context concat dedups across turns");
+        CK(strcmp(q.items[0].text, "what is wasi? who is developing wasi?") == 0,
+           "context concat emitted as single query");
     }
     query_plan_free(&q);
 }

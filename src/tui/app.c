@@ -30,6 +30,7 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
 }
 #else
 #include <termios.h>
+#include <poll.h>
 
 static struct termios g_saved;
 static int g_raw = 0;
@@ -201,6 +202,64 @@ static void run_palette(ms_db_t *db, search_provider_t *provider, const char *li
     (void)provider;
 }
 
+/* Read one byte, waiting at most ms. Returns 1 on a byte, 0 on timeout/EOF. */
+static int read_byte_timeout(char *out, int ms) {
+    struct pollfd pfd; pfd.fd = 0; pfd.events = POLLIN; pfd.revents = 0;
+    if (poll(&pfd, 1, ms) <= 0) return 0;
+    return read(0, out, 1) == 1;
+}
+
+/* Activate the selected menu item. Returns 1 to quit, 2 to switch focus to
+   the search bar, 0 to stay in menu focus. */
+static int menu_activate(ms_db_t *db, search_provider_t *provider, int sel,
+                         const char *input, sbuf_t *s) {
+    char line[4400];
+    switch (sel) {
+    case 0: /* Search */
+        return 2;
+    case 1: /* Add URL */
+        if (input && input[0]) { snprintf(line, sizeof line, "add %s", input); run_palette(db, provider, line, s); }
+        else sb_add(s, "Add URL: type a URL in the search bar, Tab to this menu, then Enter.");
+        return 0;
+    case 2: /* Crawl */
+        if (input && input[0]) { snprintf(line, sizeof line, "crawl %s", input); run_palette(db, provider, line, s); }
+        else sb_add(s, "Crawl: type a URL in the search bar, Tab to this menu, then Enter.");
+        return 0;
+    case 3: /* Stats */
+        run_capture(0, db_handle(db), s); return 0;
+    case 4: /* Graph */
+        run_capture(1, db_handle(db), s); return 0;
+    case 5: /* Export */
+        if (input && input[0]) { int rc = export_md(db_handle(db), input); sb_addf(s, rc==0?"exported %s":"export failed", input); }
+        else sb_add(s, "Export: type an output filename in the search bar, Tab to this menu, then Enter.");
+        return 0;
+    case 6: { /* Update */
+        const char *src = getenv("MSEARCH_SRC");
+        char homedir[1024];
+        if (!src || !src[0]) {
+            const char *home = getenv("HOME");
+            snprintf(homedir, sizeof homedir, "%s/msearch", home ? home : ".");
+            src = homedir;
+        }
+        char out[1024]; out[0] = 0;
+        int urc = msearch_update(src, out, sizeof out);
+        sb_addf(s, "update: %s (rc %d)", out, urc);
+        return 0;
+    }
+    case 7: /* AI (Ollama) */
+        sb_addf(s, "AI (Ollama): %s. Model-backed answers are enabled from the CLI — see 'msearch help'.",
+                ollama_available() ? "installed" : "not installed (pkg install ollama)");
+        return 0;
+    case 8: /* Online/Offline */
+        g_offline = is_offline() ? 0 : 1;
+        sb_addf(s, "mode: %s", is_offline() ? "Local Datasets" : "web scenarios");
+        return 0;
+    case 9: /* Quit */
+        return 1;
+    }
+    return 0;
+}
+
 int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
     if (!isatty(0) || !isatty(1)) return -1;
     if (tcgetattr(0,&g_saved)!=0) return -1;
@@ -231,18 +290,37 @@ int tui_run(ms_db_t *db, search_provider_t *provider, volatile int *cancel) {
         if (ch == 4 && ilen == 0) break;
         if (ch=='\n'||ch=='\r') {
             input[ilen]=0;
+            if (focus==1) {
+                int act = menu_activate(db, provider, sel, input, &results);
+                if (act==1) break;
+                if (act==2) focus=0;
+                ilen=0; input[0]=0; scroll=0; draw(&results,sel,focus,input,scroll,coll); continue;
+            }
             if (input[0]==':' && ilen>1) run_palette(db, provider, input+1, &results);
-            else if (input[0]) run_query(db, provider, input, &results);
+            else if (input[0]) {
+                sb_add(&results, "Searching..."); scroll=0;
+                draw(&results,sel,focus,input,scroll,coll);
+                run_query(db, provider, input, &results);
+            }
             ilen=0; input[0]=0; scroll=0; draw(&results,sel,focus,input,scroll,coll); continue;
         }
         if (ch==127||ch==8) { if(ilen>0)input[--ilen]=0; draw(&results,sel,focus,input,scroll,coll); continue; }
         if (ch=='\t') { focus = focus?0:1; draw(&results,sel,focus,input,scroll,coll); continue; }
-        if (ch=='?') { g_help = !g_help; draw(&results,sel,focus,input,scroll,coll); continue; }
-        if (ch=='q' && ilen==0 && focus==0) break;
+        if (ch=='?') {
+            if (!g_help) sb_add(&results,
+                "Help: type a question, Enter to search. ':' commands (add/crawl/stats/graph/export/learn/collections). "
+                "Tab focuses the menu, arrows select, Enter activates. 'q' quits when the search bar is empty.");
+            g_help = !g_help; draw(&results,sel,focus,input,scroll,coll); continue;
+        }
+        if (ch=='q' && ilen==0) break;
         if (ch==27) {
-            char b1,b2; if (read(0,&b1,1)<=0) break; if (read(0,&b2,1)<=0) break;
-            if (b1=='['&&b2=='A'){ if(focus==1) sel=(sel+NMENU-1)%NMENU; else scroll--; draw(&results,sel,focus,input,scroll,coll); }
-            else if (b1=='['&&b2=='B'){ if(focus==1) sel=(sel+1)%NMENU; else scroll++; draw(&results,sel,focus,input,scroll,coll); }
+            /* Arrow keys arrive as ESC [ A/B (or ESC O A/B); a lone Esc must
+               not block waiting for bytes that will never come. */
+            char b1,b2;
+            if (!read_byte_timeout(&b1, 50)) continue;
+            if (!read_byte_timeout(&b2, 50)) continue;
+            if ((b1=='['||b1=='O')&&b2=='A'){ if(focus==1) sel=(sel+NMENU-1)%NMENU; else scroll--; draw(&results,sel,focus,input,scroll,coll); }
+            else if ((b1=='['||b1=='O')&&b2=='B'){ if(focus==1) sel=(sel+1)%NMENU; else scroll++; draw(&results,sel,focus,input,scroll,coll); }
             continue;
         }
         if (ch>=32 && ilen+1<sizeof input){ input[ilen++]=ch; input[ilen]=0; scroll=0; draw(&results,sel,focus,input,scroll,coll); }

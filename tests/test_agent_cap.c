@@ -45,6 +45,15 @@ int main(void) {
     add_page(db, "https://a.test/x", "a.test",
              "the sky is blue today and it is clear across the whole horizon");
 
+    /* Reopen as a session DB with the corpus ATTACHed as "mem": the native
+       provider and agent turn persistence only operate in that mode (a bare
+       corpus handle makes native search return zero candidates). */
+    db_close(db);
+    int mem_ok = 0;
+    if (db_session_open(&db, p, &mem_ok) != 0 || !mem_ok) {
+        printf("session open fail\n"); return 1;
+    }
+
     search_provider_t *prov = search_provider_native(db);
     CK(prov != NULL, "native provider");
     agent_t *a = agent_create(db, prov);

@@ -99,15 +99,20 @@ int redirect_scheme_allowed(const char *orig_scheme, const char *new_scheme,
     return 0;
 }
 
-/* Redirect hop policy (pure, no network). Enforces the redirect count budget
-   and validates the scheme. Scheme downgrade is also checked by
-   redirect_scheme_allowed(); the redirect target's address safety is enforced
-   by ssrf_host_allowed() right after this call, so cross-host redirects to
-   public addresses are allowed here. */
+/* Redirect hop policy (pure, no network). Same-host only: the redirect
+   target host must be present and equal (case-insensitive) to the origin
+   host. Also enforces the redirect count budget and validates the scheme.
+   Scheme downgrade is checked by redirect_scheme_allowed(); the target's
+   address safety is enforced by ssrf_host_allowed() right after this call. */
 int redirect_policy_check(const char *orig_host, const char *scheme,
                           const char *host, int redirects_left,
                           char *err, size_t errsz) {
-    (void)orig_host; (void)host;
+    if (!host || !host[0] || !orig_host || !orig_host[0]) {
+        snprintf(err, errsz, "redirect missing host"); return -1;
+    }
+    if (strcasecmp(orig_host, host) != 0) {
+        snprintf(err, errsz, "cross-host redirect rejected"); return -1;
+    }
     if (!scheme || (strcmp(scheme, "http") != 0 && strcmp(scheme, "https") != 0)) {
         snprintf(err, errsz, "unsupported redirect scheme"); return -1;
     }
@@ -286,6 +291,14 @@ static int do_fetch(const char *url, fetch_result_t *out,
     out->final_url = strdup(canon);
     out->status_code = status;
     out->content_type = normalize_media_type(ctype[0] ? ctype : NULL);
+    /* NUL-terminate the body so text consumers (extract_links/extract_loc)
+       can safely treat it as a C string; length-based consumers unaffected. */
+    if (!b.data) { b.data = malloc(1); if (b.data) b.cap = 1; }
+    else if (b.len + 1 > b.cap) {
+        unsigned char *np = realloc(b.data, b.len + 1);
+        if (np) { b.data = np; b.cap = b.len + 1; }
+    }
+    if (b.data && b.len < b.cap) b.data[b.len] = 0;
     out->body = b.data;
     out->body_len = b.len;
     char hash[17]; fnv1a_hex(b.data, b.len, hash);
@@ -312,6 +325,17 @@ static int fetch_url_range_curl(const char *url, fetch_result_t *out,
                                 char *err, size_t errsz);
 static fetch_fn_t g_fetch = fetch_url_curl;
 static fetch_range_fn_t g_fetch_range = fetch_url_range_curl;
+static int fetch_cond_curl(const char *url, const char *etag, const char *lm,
+                           fetch_result_t *out, long timeout_ms, size_t max_bytes,
+                           volatile int *cancel, char *err, size_t errsz);
+/* Adapter: route conditional fetches through the plain fake-fetcher seam. */
+static int fetch_cond_via_ops(const char *url, const char *etag, const char *lm,
+                              fetch_result_t *out, long timeout_ms, size_t max_bytes,
+                              volatile int *cancel, char *err, size_t errsz) {
+    (void)etag; (void)lm;
+    return g_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz);
+}
+static fetch_cond_fn_t g_fetch_cond = fetch_cond_curl;
 
 static int fetch_url_curl(const char *url, fetch_result_t *out,
               long timeout_ms, size_t max_bytes,
@@ -332,7 +356,14 @@ int fetch_url(const char *url, fetch_result_t *out,
     return g_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz);
 }
 
-void fetch_set_ops(fetch_fn_t fn) { g_fetch = fn ? fn : fetch_url_curl; }
+void fetch_set_ops(fetch_fn_t fn) {
+    g_fetch = fn ? fn : fetch_url_curl;
+    /* The crawler fetches pages via fetch_url_cond; route that through the
+       same seam so a fake fetcher covers the whole crawl path. An explicit
+       fetch_cond_set_ops() after this still wins. */
+    if (fn) g_fetch_cond = fetch_cond_via_ops;
+    else if (g_fetch_cond == fetch_cond_via_ops) g_fetch_cond = fetch_cond_curl;
+}
 fetch_fn_t fetch_get_ops(void) { return g_fetch; }
 
 int fetch_url_range(const char *url, fetch_result_t *out,
@@ -351,8 +382,6 @@ static int fetch_cond_curl(const char *url, const char *etag, const char *lm,
                            volatile int *cancel, char *err, size_t errsz) {
     return do_fetch(url, out, timeout_ms, max_bytes, cancel, err, errsz, -1, -1, etag, lm);
 }
-static fetch_cond_fn_t g_fetch_cond = fetch_cond_curl;
-
 int fetch_url_cond(const char *url, const char *etag, const char *last_modified,
                    fetch_result_t *out, long timeout_ms, size_t max_bytes,
                    volatile int *cancel, char *err, size_t errsz) {

@@ -163,7 +163,7 @@ int discover_site(const char *seed, int max_pages, const char *scope,
 
         /* harvest outlinks + anchors into the registry (no corpus page) */
         char links[32][1024];
-        int nl = extract_links(fr.final_url ? fr.final_url : it.url, links, 32);
+        int nl = extract_links(fr.body ? (const char *)fr.body : "", links, 32);
         for (int i = 0; i < nl; i++) {
             char full[1024];
             if (links[i][0] == '/') snprintf(full, sizeof full, "%s://%s%s", ip.scheme, ip.host, links[i]);
