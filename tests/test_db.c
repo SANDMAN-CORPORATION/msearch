@@ -1,3 +1,6 @@
+#define _GNU_SOURCE
+extern char *mkdtemp(char *);
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,10 +25,8 @@ static long long query_int(const char *path, const char *sql) {
 }
 
 int main(void) {
-    char tmpl[] = "msearch_test_db_XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    CK(dir != NULL, "mkdtemp");
-    if (!dir) return 1;
+char dir[] = "msearch_test_db_tmp";
+mkdir(dir);
 
     char path[1024];
     snprintf(path, sizeof path, "%s/memory.db", dir);

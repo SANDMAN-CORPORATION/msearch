@@ -117,8 +117,8 @@ static int capture_event(void *ctx, const agent_event_t *ev) {
 /* ---------------- helpers ---------------- */
 
 static void make_tmpdir(char *dir_out, size_t osz) {
-    snprintf(dir_out, osz, "msearch_agent_test_XXXXXX");
-    if (!mkdtemp(dir_out)) { perror("mkdtemp"); dir_out[0] = 0; }
+snprintf(dir_out, osz, "msearch_agent_test_tmp");
+mkdir(dir_out);
 }
 
 static void cleanup_tmpdir(const char *dir) {
