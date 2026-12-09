@@ -548,6 +548,7 @@ int main(int argc, char **argv) {
 
     if (db_memory_init(mem_path) != 0)
         LOGI("warning: memory init failed at %s\n", mem_path);
+    env_set("MSEARCH_MEMORY", mem_path);
 
     /* Human-friendly: help / version / doctor. */
     if (argc >= 2 && (strcmp(argv[1],"help")==0 || strcmp(argv[1],"--help")==0 || strcmp(argv[1],"-h")==0)) {

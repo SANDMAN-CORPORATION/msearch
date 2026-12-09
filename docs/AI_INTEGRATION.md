@@ -58,3 +58,10 @@ print(r.choices[0].message.content)
 - AI is opt-in; unset `MSEARCH_MODEL_URL` → deterministic only.
 - Endpoint unreachable → msearch skips AI and returns deterministic results.
 - No telemetry; the model endpoint is the only network target you configure.
+## Web Discovery, Crawling, and Local Corpus
+
+msearch is a local-first crawler and search engine. It does not automatically discover the entire web from a natural-language question. Crawlers require seed URLs (and submissions, sitemaps, DNS/domain data, feeds, or inbound links) to begin traversal; coverage grows by following links from already-fetched pages. msearch therefore needs seeds or an optional external discovery provider (SearXNG/Brave) to obtain starting URLs.
+
+msearch stores acquired pages and passages in a local SQLite corpus. Crawling and seeding consume device storage, so limit crawl depth, page counts, and scope on low-storage edge devices.
+
+Large search engines differ: they maintain massive indexed databanks and serve results from those indexes. Users query their databanks; they do not crawl or fetch the web themselves. msearch instead keeps a smaller, inspectable corpus under user control.

@@ -214,7 +214,7 @@ int agent_run(agent_t *a, const agent_request_t *req,
     LOGI("query plan: %zu queries\n", plan.count);
 
     /* --- Optional AI query expansion (subordinate; deterministic first) --- */
-    if (model_available() && model_task_policy(text) && plan.count < req->max_queries) {
+    if (req->model_enabled && model_available() && model_task_policy(text) && plan.count < req->max_queries) {
         char ai[8192];
         if (model_complete(text, ai, sizeof ai) == 0 && ai[0]) {
             char *save = NULL;
