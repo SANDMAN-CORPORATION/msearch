@@ -33,8 +33,29 @@ static void set_err(search_provider_t *p, const char *code,
     p->err_retryable = retryable;
 }
 
+/* Stopwords excluded from native FTS AND queries. A natural-language question
+   like "who runs sandman corporation" must not become `who AND runs AND
+   sandman AND corporation` (requires all four in one passage -> zero hits).
+   Only content terms are ANDed; `req->text` still carries the original text
+   for display/external providers. */
+static const char *NATIVE_STOP[] = {
+    "a","an","the","of","to","in","on","at","for","and","or","is","are",
+    "was","were","be","been","being","by","with","from","as","that","this",
+    "these","those","it","its","what","who","when","where","why","how",
+    "which","do","does","did","can","could","would","should","will",
+    NULL
+};
+
+static int is_stop_len(const char *s, size_t len) {
+    for (int i = 0; NATIVE_STOP[i]; i++)
+        if (strlen(NATIVE_STOP[i]) == len && memcmp(s, NATIVE_STOP[i], len) == 0)
+            return 1;
+    return 0;
+}
+
 /* Build FTS5 MATCH from a planner string. Planner guarantees lowercase
-   alphanumeric tokens (M0 §11). Terms are joined with AND; up to 8. */
+   alphanumeric tokens (M0 §11). Stopwords are filtered; content terms are
+   joined with AND; up to 8. */
 static int build_match(const char *planner_text, char *out, size_t outsz) {
     out[0] = 0;
     if (!planner_text || !planner_text[0]) return 0;
@@ -47,7 +68,7 @@ static int build_match(const char *planner_text, char *out, size_t outsz) {
         const char *s = p;
         while (*p && isalnum((unsigned char)*p)) p++;
         size_t tl = (size_t)(p - s);
-        if (tl < 2) continue;
+        if (tl < 2 || is_stop_len(s, tl)) continue;
         if (used > 0) {
             if (off + 5 >= outsz) break;
             memcpy(out + off, " AND ", 5);
