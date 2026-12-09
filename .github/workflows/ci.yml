@@ -14,7 +14,7 @@ jobs:
           - os: ubuntu-latest
             shell: bash
           - os: windows-latest
-            shell: msys2 {0}
+            shell: "msys2 {0}"
     steps:
       - uses: actions/checkout@v4
       - name: install dependencies (Linux)
